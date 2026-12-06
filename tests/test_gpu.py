@@ -2,6 +2,8 @@
 
 import subprocess
 
+import pytest
+
 from vram_mcp import gpu
 
 
@@ -127,28 +129,21 @@ def test_max_free_mb_empty_is_none():
 _MINIMAL_ENV = {"PATH": r"C:\Windows\system32", "SYSTEMROOT": r"C:\Windows"}
 
 
-def test_nvidia_smi_gets_program_files_under_a_minimal_windows_env():
-    env = gpu._nvidia_smi_env(
-        _MINIMAL_ENV, program_files=lambda: r"C:\Program Files", windows=True,
-    )
-    assert env == {**_MINIMAL_ENV, "ProgramFiles": r"C:\Program Files"}
-
-
-def test_nvidia_smi_inherits_an_env_that_has_program_files():
-    for name in ("ProgramFiles", "PROGRAMW6432"):
-        environ = {**_MINIMAL_ENV, name: r"D:\Apps"}
-        assert gpu._nvidia_smi_env(
-            environ, program_files=lambda: r"C:\Program Files", windows=True,
-        ) is None
-
-
-def test_nvidia_smi_inherits_the_env_off_windows_or_without_a_registry_value():
-    assert gpu._nvidia_smi_env(
-        _MINIMAL_ENV, program_files=lambda: "/opt", windows=False,
-    ) is None
-    assert gpu._nvidia_smi_env(
-        _MINIMAL_ENV, program_files=lambda: None, windows=True,
-    ) is None
+@pytest.mark.parametrize("extra, windows, registry, added", [
+    ({}, True, r"C:\Program Files", True),
+    ({"ProgramFiles": r"D:\Apps"}, True, r"C:\Program Files", False),
+    ({"PROGRAMW6432": r"D:\Apps"}, True, r"C:\Program Files", False),
+    ({}, False, r"C:\Program Files", False),
+    ({}, True, None, False),
+])
+def test_nvidia_smi_env_adds_program_files_only_when_windows_lacks_it(
+        monkeypatch, extra, windows, registry, added):
+    environ = {**_MINIMAL_ENV, **extra}
+    monkeypatch.setattr(gpu.os, "environ", environ)
+    monkeypatch.setattr(gpu, "_WINDOWS", windows)
+    monkeypatch.setattr(gpu, "_program_files", lambda: registry)
+    expected = {**environ, "ProgramFiles": registry} if added else None
+    assert gpu._nvidia_smi_env() == expected
 
 
 def test_run_passes_the_nvidia_smi_env(monkeypatch):

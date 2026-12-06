@@ -7,6 +7,7 @@ still use ``[]`` as their unknown sentinel.
 
 from __future__ import annotations
 
+import functools
 import os
 import subprocess
 from typing import Callable, Optional
@@ -23,6 +24,10 @@ _NVIDIA_SMI_CMD = [
 ]
 
 
+_WINDOWS = os.name == "nt"
+
+
+@functools.cache
 def _program_files() -> Optional[str]:
     """The Program Files directory from the registry, or ``None``."""
     try:
@@ -37,10 +42,7 @@ def _program_files() -> Optional[str]:
         return None
 
 
-def _nvidia_smi_env(
-    environ=None, program_files: Callable[[], Optional[str]] = _program_files,
-    windows: Optional[bool] = None,
-) -> Optional[dict]:
+def _nvidia_smi_env() -> Optional[dict]:
     """The environment for ``nvidia-smi``, or ``None`` to inherit ours.
 
     On Windows, ``nvidia-smi`` prints "Failed to initialize NVML: Unknown
@@ -48,19 +50,17 @@ def _nvidia_smi_env(
     unset, and MCP clients start servers with a minimal environment that
     lacks them. In-process NVML is unaffected.
     """
-    environ = os.environ if environ is None else environ
-    windows = os.name == "nt" if windows is None else windows
-    names = {name.upper() for name in environ}
-    if not windows or names & {"PROGRAMFILES", "PROGRAMW6432"}:
+    if not _WINDOWS or any(
+        name.upper() in ("PROGRAMFILES", "PROGRAMW6432") for name in os.environ
+    ):
         return None
-    path = program_files()
-    if not path:
-        return None
-    return {**environ, "ProgramFiles": path}
+    path = _program_files()
+    return {**os.environ, "ProgramFiles": path} if path else None
 
 
 def _run(cmd: list[str], timeout: int = 5) -> str:
-    """Run ``cmd`` and return stdout. Raises on non-zero exit / missing binary.
+    """Run ``cmd``, an ``nvidia-smi`` command, under :func:`_nvidia_smi_env`,
+    and return stdout. Raises on non-zero exit / missing binary.
 
     Isolated in its own function so tests can monkeypatch it (or callers can
     pass their own ``runner`` to :func:`gpu_status`).
