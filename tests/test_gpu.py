@@ -295,6 +295,28 @@ def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
     release.set()
 
 
+def test_nvidia_smi_gets_only_what_remains_of_the_deadline(monkeypatch):
+    import time
+
+    class Slow(_FakeNvml):
+        def nvmlInit(self):
+            time.sleep(0.15)
+            raise OSError("gone")
+
+    monkeypatch.setattr(gpu, "_run", _raise(AssertionError))
+    late = gpu.observe_gpu(0, nvml=Slow(), timeout=0.1)
+    assert late.error == "GPU reading did not finish within 0.1 s"
+    assert gpu._current.done.wait(1)
+    assert gpu._current.observation.error == "NVML: OSError; no time left for nvidia-smi"
+
+
+def test_callers_sharing_a_reading_get_their_own_rows():
+    fake = _FakeNvml()
+    first = gpu.observe_gpu(0, nvml=fake)
+    first.data[0]["free_mb"] = 0
+    assert gpu._current.observation.data[0]["free_mb"] == 14459
+
+
 def test_a_joining_caller_waits_only_until_the_shared_deadline(monkeypatch):
     import time
 

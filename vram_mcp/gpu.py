@@ -15,6 +15,7 @@ still use ``[]`` as their unknown sentinel.
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import threading
 import time
@@ -76,11 +77,12 @@ def _error_text(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def _collect(index: int, nvml) -> Observation[list[dict]]:
+def _collect(index: int, nvml, deadline: float) -> Observation[list[dict]]:
     """The whole GPU reading, run on the worker thread.
 
     NVML first; ``nvidia-smi`` when NVML fails for any reason but a missing
-    index or a driver timeout, which ``nvidia-smi`` would only repeat.
+    index or a driver timeout, which ``nvidia-smi`` would only repeat, and
+    only within what remains of the reading's ``deadline``.
     """
     scope = f"gpu:index={index}"
     try:
@@ -92,7 +94,11 @@ def _collect(index: int, nvml) -> Observation[list[dict]]:
         if _error_text(exc) == "NVMLError_Timeout":
             return Observation(None, "nvml", error="NVML reported a driver timeout",
                                scope=scope)
-        fallback = _observe_smi(index, _run)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return Observation(None, "nvml", scope=scope,
+                               error=f"NVML: {_error_text(exc)}; no time left for nvidia-smi")
+        fallback = _observe_smi(index, lambda cmd: _run(cmd, timeout=remaining))
         if fallback.known:
             return fallback
         return Observation(None, "nvml+nvidia-smi", scope=scope,
@@ -103,7 +109,8 @@ def _collect(index: int, nvml) -> Observation[list[dict]]:
 class _Read:
     """One GPU reading on its own daemon thread, due by ``deadline``."""
 
-    def __init__(self, key, collect: Callable[[], Observation], timeout: float, scope: str):
+    def __init__(self, key, collect: Callable[[float], Observation], timeout: float,
+                 scope: str):
         self.key = key
         self.timeout = timeout
         self.deadline = time.monotonic() + timeout
@@ -115,7 +122,7 @@ class _Read:
 
     def _run(self, collect):
         try:
-            self.observation = collect()
+            self.observation = collect(self.deadline)
         except Exception as exc:  # a defect in collection, not a reading
             self.observation = Observation(None, "nvml", scope=self._scope,
                                            error=f"GPU reading failed: {_error_text(exc)}")
@@ -127,7 +134,7 @@ _reads = threading.Lock()
 _current: Optional[_Read] = None
 
 
-def _bounded(key, collect: Callable[[], Observation], timeout: float,
+def _bounded(key, collect: Callable[[float], Observation], timeout: float,
              scope: str) -> Observation:
     """``collect()`` on a worker thread, answered by its deadline.
 
@@ -148,7 +155,12 @@ def _bounded(key, collect: Callable[[], Observation], timeout: float,
     if not job.done.wait(max(0.0, job.deadline - time.monotonic())):
         return Observation(None, "nvml", scope=scope,
                            error=f"GPU reading did not finish within {job.timeout:g} s")
-    return job.observation
+    # Each caller gets its own rows: the observation is frozen, its rows are not.
+    observation = job.observation
+    if observation.data:
+        observation = dataclasses.replace(
+            observation, data=[dict(row) for row in observation.data])
+    return observation
 
 # The fields we request, in order, from nvidia-smi.
 _QUERY_FIELDS = "index,uuid,name,memory.total,memory.used,memory.free"
@@ -160,7 +172,7 @@ _NVIDIA_SMI_CMD = [
 ]
 
 
-def _run(cmd: list[str], timeout: int = 5) -> str:
+def _run(cmd: list[str], timeout: float = 5) -> str:
     """Run ``cmd`` and return stdout. Raises on non-zero exit / missing binary.
 
     Isolated in its own function so tests can monkeypatch it (or callers can
@@ -211,7 +223,7 @@ def observe_gpu(
     """
     if runner is not None:
         return _observe_smi(index, runner)
-    return _bounded((index, id(nvml)), lambda: _collect(index, nvml), timeout,
+    return _bounded((index, id(nvml)), lambda deadline: _collect(index, nvml, deadline), timeout,
                     f"gpu:index={index}")
 
 
