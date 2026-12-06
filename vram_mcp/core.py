@@ -11,7 +11,7 @@ import math
 import time
 from typing import Callable, Optional
 
-from ._util import bytes_to_mb as _shared_bytes_to_mb
+from ._util import BYTES_PER_MB, bytes_to_mb as _shared_bytes_to_mb
 from .models import canonical_model
 from .observations import Observation
 
@@ -559,7 +559,7 @@ def kv_cache_mb(model_info, num_ctx: int,
         key_dim = key_dim or embedding // head_count
         value_dim = value_dim or embedding // head_count
     total = num_ctx * parallel * layer_heads * (key_dim + value_dim) * KV_BYTES_PER_ELEMENT
-    return -(-total // (1024 * 1024)), None
+    return -(-total // BYTES_PER_MB), None
 
 
 def ensure_free(

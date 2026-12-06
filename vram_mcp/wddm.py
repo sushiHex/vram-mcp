@@ -192,7 +192,7 @@ class PagingMonitor:
                  clock: Callable[[], float] = time.monotonic,
                  interval: float = 1.0) -> None:
         self.index = index
-        self._bus_id_fn = bus_id_fn or (lambda: _nvml_bus_id(index))
+        self._bus_id_fn = bus_id_fn or (lambda: _nvml.pci_bus_id(index))
         self._adapters_fn = adapters_fn or wddm_adapters
         self._counters = counters or CounterReader((_ENGINES,))
         self._clock = clock
@@ -291,10 +291,6 @@ def system_engine_ticks(counters: dict[str, list[Sample]], luid: int) -> dict[st
     if any(status not in _VALID_DATA for _, status, _ in system):
         raise LookupError("an engine counter on the selected adapter is unreadable")
     return {match.group(0): value for match, _, value in system}
-
-
-def _nvml_bus_id(index: int) -> Optional[str]:
-    return _nvml.observe_processes(index).device
 
 
 class NonLocalMemory:
