@@ -296,6 +296,14 @@ def test_process_observation_names_its_device_in_either_binding_form():
     assert nvml_mod.observe_processes(0, nvml=fake).device == "00000000:41:00.0"
 
 
+def test_pci_bus_id_reads_the_address_without_listing_processes():
+    fake = FakeNvml()
+    fake.bus_id = b"00000000:41:00.0"
+    fake.nvmlDeviceGetComputeRunningProcesses_v3 = None  # touched -> TypeError
+    assert nvml_mod.pci_bus_id(0, nvml=fake) == "00000000:41:00.0"
+    assert nvml_mod.pci_bus_id(0, nvml=FakeNvml(fail_init=True)) is None
+
+
 def test_an_unreadable_bus_id_leaves_the_process_reading_intact():
     fake = FakeNvml(compute_procs=[_Proc(7, None)])
     fake.nvmlDeviceGetPciInfo = lambda handle: (_ for _ in ()).throw(FakeNVMLError("no"))
