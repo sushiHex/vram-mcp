@@ -99,13 +99,119 @@ def test_observe_gpu_reports_missing_selected_index():
     assert "index 2" in result.error
 
 
+def _no_nvml(index, nvml=None):
+    raise gpu._NvmlUnavailable("NVML Shared Library Not Found")
+
+
 def test_gpu_status_default_runner_no_nvidia_smi(monkeypatch):
-    # Force the real _run to look like nvidia-smi is missing.
+    # Force NVML and the real _run to look missing.
     def boom(cmd, timeout=5):
         raise FileNotFoundError
 
+    monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
     monkeypatch.setattr(gpu, "_run", boom)
     assert gpu.gpu_status() == []
+
+
+class _FakeNvml:
+    """pynvml's surface as observe_gpu uses it: one 24 GiB GPU."""
+
+    nvmlMemory_v2 = object()
+
+    def __init__(self, count=1):
+        self.count = count
+        self.shutdowns = 0
+
+    def nvmlInit(self):
+        pass
+
+    def nvmlShutdown(self):
+        self.shutdowns += 1
+
+    def nvmlDeviceGetCount(self):
+        return self.count
+
+    def nvmlDeviceGetHandleByIndex(self, index):
+        return index
+
+    def nvmlDeviceGetMemoryInfo(self, handle, version):
+        assert version is self.nvmlMemory_v2
+        mib = 1024 * 1024
+
+        class Memory:
+            total, used, free = 24576 * mib, 9866 * mib, 14459 * mib
+        return Memory
+
+    def nvmlDeviceGetName(self, handle):
+        return b"NVIDIA GeForce RTX 3090"
+
+    def nvmlDeviceGetUUID(self, handle):
+        return "GPU-3090"
+
+
+def test_observe_gpu_reads_nvml_in_process():
+    fake = _FakeNvml()
+    observation = gpu.observe_gpu(0, nvml=fake)
+    assert observation.known and observation.source == "nvml"
+    assert observation.data == [{
+        "index": 0, "uuid": "GPU-3090", "name": "NVIDIA GeForce RTX 3090",
+        "total_mb": 24576, "used_mb": 9866, "free_mb": 14459,
+    }]
+    assert fake.shutdowns == 1
+
+
+def test_observe_gpu_reports_an_index_nvml_lacks():
+    observation = gpu.observe_gpu(1, nvml=_FakeNvml(count=1))
+    assert observation.data is None
+    assert observation.error == "GPU index 1 was not reported"
+
+
+def test_observe_gpu_falls_back_to_nvidia_smi_without_nvml(monkeypatch):
+    monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
+    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: FAKE_CSV)
+    observation = gpu.observe_gpu(0)
+    assert observation.known and observation.source == "nvidia-smi"
+    assert observation.data[0]["uuid"] == "GPU-4090"
+
+
+def test_observe_gpu_names_both_failures(monkeypatch):
+    def missing(cmd, timeout=5):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
+    monkeypatch.setattr(gpu, "_run", missing)
+    observation = gpu.observe_gpu(0)
+    assert observation.data is None and observation.source == "nvml+nvidia-smi"
+    assert observation.error == (
+        "NVML: NVML Shared Library Not Found; nvidia-smi not found")
+
+
+def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(gpu, "_stalled", None)
+    release = threading.Event()
+    calls = []
+
+    def stuck(index, nvml=None):
+        calls.append(index)
+        release.wait(5)
+        return {"index": index}
+
+    def smi(cmd, timeout=5):
+        raise AssertionError("a stalled driver must not be retried through nvidia-smi")
+
+    monkeypatch.setattr(gpu, "_nvml_row", stuck)
+    monkeypatch.setattr(gpu, "_run", smi)
+    first = gpu.observe_gpu(0, timeout=0.05)
+    assert first.data is None and first.error == "NVML did not answer within 0.05 s"
+    second = gpu.observe_gpu(0, timeout=0.05)
+    assert second.error == "an earlier NVML read has not returned"
+    assert calls == [0]  # no second thread was stranded
+
+    release.set()
+    gpu._stalled.join(1)
+    assert gpu.observe_gpu(0, timeout=1).known
 
 
 def test_max_free_mb():

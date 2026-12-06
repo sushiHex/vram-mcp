@@ -9,7 +9,7 @@ Every tool is ``async def`` and runs its blocking body (subprocess spawns,
 NVML sessions, HTTP calls, file locks) in a worker thread via
 ``anyio.to_thread.run_sync`` — the installed FastMCP invokes sync tools
 directly on the asyncio event loop, so a plain ``def`` tool would block the
-whole server (pings included) for the duration of every nvidia-smi call.
+whole server (pings included) for the duration of every GPU reading.
 """
 
 from __future__ import annotations
@@ -223,7 +223,7 @@ def _run_detection(status: dict) -> None:
 
 
 def _fmt_free(free_mb) -> str:
-    return "unknown (nvidia-smi unavailable)" if free_mb is None else f"{free_mb} MB"
+    return "unknown (GPU reading unavailable)" if free_mb is None else f"{free_mb} MB"
 
 
 def _stable_claim_entries(records) -> list[dict] | None:
@@ -1036,14 +1036,14 @@ def _trend_impl(hours: float) -> dict:
         # Name every reason a window can be empty, not just the two knobs: a
         # status call with no GPU rows is never sampled either (see
         # _run_detection), which is the permanent state of a machine whose
-        # nvidia-smi doesn't work — a user told to check the throttle and
+        # GPU reading doesn't work — a user told to check the throttle and
         # VRAM_MCP_AUDIT would be chasing two causes that aren't theirs.
         text = (
             f"No VRAM samples in the last {hours}h. Samples are recorded only on "
             f"status calls that returned GPU readings, at most once per "
             f"{_SAMPLE_SECONDS:g}s (VRAM_MCP_SAMPLE_SECONDS). So: no status call "
             "in that window, sampling turned off by VRAM_MCP_AUDIT=0, or no "
-            "usable GPU reading to record (nvidia-smi missing or failing)."
+            "usable GPU reading to record (NVML and nvidia-smi missing or failing)."
         )
     else:
         # "now unknown" rather than a stale number: latest_free_mb describes the
