@@ -73,6 +73,13 @@ def gpu_fn_sequence(free_values):
 
 # ---- combined_status --------------------------------------------------------
 
+def test_a_reading_that_lists_no_gpu_covers_no_capacity():
+    status = core.combined_status(lambda: Observation([], "nvml"), FakeOllama([]))
+    assert status["observations"]["gpu"]["status"] == "available"
+    assert status["free_mb"] is None
+    assert status["pressure"]["coverage"]["capacity"] is False
+
+
 def test_combined_status():
     models = [
         {"name": "big", "size": gb_bytes(8), "size_vram": gb_bytes(8),

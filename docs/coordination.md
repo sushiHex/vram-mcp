@@ -199,8 +199,8 @@ the admission decision:
 to distinguish cases. Even `fits` uses on-disk size as an estimate, not a
 guarantee of runtime VRAM needs. Admission fails closed: `free_unknown` and
 `size_unknown` refuse rather than admit a load nobody checked, and
-`force=True` is the explicit override, except under `strict_fit`. A host without a working `nvidia-smi`
-or NVML therefore needs `force=True` for every new load. A resident model
+`force=True` is the explicit override, except under `strict_fit`. A host where neither NVML nor `nvidia-smi`
+works therefore needs `force=True` for every new load. A resident model
 needs no second copy of its full on-disk size, so reservations do not reject a
 keep-alive refresh.
 

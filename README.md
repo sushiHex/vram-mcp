@@ -19,8 +19,9 @@ as a separate `llama-server`.
 ## Get started
 
 Use **Python 3.10+**, a running **Ollama** instance, and an **NVIDIA GPU with
-drivers** for memory readings. Windows and Linux are tested. Without
-`nvidia-smi` or NVML, claims and unloads still work, but some readings are
+drivers** for memory readings, which vram-mcp takes in-process through NVML,
+falling back to `nvidia-smi`. Windows and Linux are tested. Without
+either, claims and unloads still work, but some readings are
 unavailable, and `warm` needs `force=True` because no fit can be verified.
 
 Run vram-mcp on the machine hosting Ollama and the GPU. Changing
@@ -85,13 +86,6 @@ Windows paths need escaped backslashes, such as `C:\\tools\\uvx.exe`.
 On Windows, the MCP SDK needs `pywin32`, which has no free-threaded build. If
 `uv` picks a free-threaded Python (`3.14t`) and the install fails, add
 `--python 3.13` right after `uvx`.
-
-Some clients start servers with a minimal environment that lacks
-`ProgramFiles`. Under it, `nvidia-smi` fails with "Failed to initialize NVML:
-Unknown Error", and every GPU reading is unavailable. Add `ProgramFiles` (for
-example `C:\Program Files`) to the server's environment in the client
-configuration. [#52](https://github.com/sushiHex/vram-mcp/pull/52) makes
-vram-mcp supply it.
 
 Reconnect your client after registration. It launches the server over stdio;
 running `vram-mcp` by hand waits for MCP input. Prefer a local installation?

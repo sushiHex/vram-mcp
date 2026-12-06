@@ -374,7 +374,8 @@ def combined_status(
                        and (non_local_total is not None
                             or all(p.get("non_local_mb") is not None for p in full_table)))
     result["pressure"]["coverage"] = {
-        "capacity": gpu_reading.known, "models": model_reading.known,
+        # A known reading that lists no GPU measured no capacity.
+        "capacity": bool(gpus), "models": model_reading.known,
         "processes": source is not None and process_reading.known,
         "non_local_memory": non_local_known,
         "paging": paging is not None,

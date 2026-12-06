@@ -96,7 +96,7 @@ Ollama server and does not say which GPU holds each model. On a multi-GPU or
 remote-Ollama setup, a loaded model may therefore be listed without proof that
 it resides on the selected local GPU. Check the response's `scope` and
 `observations` before combining those facts. GPU rows also include the device
-UUID when `nvidia-smi` reports it, which lets operators verify that an index
+UUID, which lets operators verify that an index
 still names the intended card after hardware or driver changes.
 
 ### Observation health
@@ -190,7 +190,7 @@ out of the bounded log.
 | --- | --- |
 | Client cannot start the server | Confirm Git and uv are installed and visible to the client. Use an absolute `uvx` or installed executable path if its PATH differs from your terminal's. Allow time for the first dependency download. |
 | Starting `vram-mcp` appears to hang | It is waiting for MCP input over stdio. Connect through an MCP client. |
-| `free_mb` is `null` or `gpus` is empty | Read `observations.gpu.error`, run `nvidia-smi` in the server's environment, and confirm the configured `VRAM_MCP_GPU_INDEX` is present. |
+| `free_mb` is `null` or `gpus` is empty | Read `observations.gpu.error`. It names NVML and, when NVML was unusable, `nvidia-smi`, the fallback; run `nvidia-smi` in the server's environment to check the driver, and confirm the configured `VRAM_MCP_GPU_INDEX` is present. |
 | `loaded` is `null` | Read `observations.ollama.error`, then check `ollama ps` and `OLLAMA_BASE_URL`. A known empty list means Ollama was reached and reported no resident models. |
 | `busy` is `null` | NVML activity or model-to-process correlation is unavailable. Check access to runner processes and the model directory; keep explicit claims for work in use. |
 | A mutation returns `outcome="unknown"` | Read its observation metadata. If `pending_until` is present, the Ollama request may still finish; do not retry that model before then. For `ensure_free`, inspect `attempts` for a pending eviction. |
