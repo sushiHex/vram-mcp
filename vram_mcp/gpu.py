@@ -114,6 +114,9 @@ class _Read:
         self.key = key
         self.timeout = timeout
         self.deadline = time.monotonic() + timeout
+        # Set once a caller's wait expires: then the reading has stalled,
+        # whatever a coarse clock says about the deadline.
+        self.stalled = False
         self.done = threading.Event()
         self.observation: Optional[Observation] = None
         self._scope = scope
@@ -149,10 +152,11 @@ def _bounded(key, collect: Callable[[float], Observation], timeout: float,
         job = _current
         if job is None or job.done.is_set():
             job = _current = _Read(key, collect, timeout, scope)
-        elif job.key != key or time.monotonic() >= job.deadline:
+        elif job.key != key or job.stalled or time.monotonic() >= job.deadline:
             return Observation(None, "nvml", scope=scope,
                                error="an earlier GPU reading has not returned")
     if not job.done.wait(max(0.0, job.deadline - time.monotonic())):
+        job.stalled = True
         return Observation(None, "nvml", scope=scope,
                            error=f"GPU reading did not finish within {job.timeout:g} s")
     # Each caller gets its own rows: the observation is frozen, its rows are not.
