@@ -217,16 +217,36 @@ def test_observe_gpu_names_both_failures_without_their_paths(monkeypatch):
     assert observation.error == "NVML: OSError; nvidia-smi not found"
 
 
-def test_nvml_errors_keep_their_fixed_message():
-    class NVMLError(Exception):
+def test_a_dependency_lookup_error_is_named_not_quoted(monkeypatch):
+    class Broken(_FakeNvml):
+        def nvmlInit(self):
+            raise KeyError("C:/private/model")
+
+    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: "")
+    observation = gpu.observe_gpu(0, nvml=Broken())
+    assert observation.source == "nvidia-smi" and observation.data == []
+    monkeypatch.setattr(gpu, "_run", _raise(FileNotFoundError))
+    assert gpu.observe_gpu(0, nvml=Broken()).error == "NVML: KeyError; nvidia-smi not found"
+
+
+def _raise(exc_type):
+    def run(cmd, timeout=5):
+        raise exc_type
+    return run
+
+
+def test_a_driver_timeout_from_nvml_is_not_retried_through_nvidia_smi(monkeypatch):
+    class NVMLError_Timeout(Exception):
         pass
 
-    class NVMLError_DriverNotLoaded(NVMLError):
-        def __str__(self):
-            return "Driver Not Loaded"
+    class Wedged(_FakeNvml):
+        def nvmlDeviceGetMemoryInfo(self, handle, version):
+            raise NVMLError_Timeout()
 
-    assert gpu._error_text(NVMLError_DriverNotLoaded()) == "Driver Not Loaded"
-    assert gpu._error_text(OSError(r"C:\secret\path")) == "OSError"
+    monkeypatch.setattr(gpu, "_run", _raise(AssertionError))
+    observation = gpu.observe_gpu(0, nvml=Wedged())
+    assert observation.data is None
+    assert observation.error == "NVML reported a driver timeout"
 
 
 def _stuck_reader(monkeypatch):
@@ -249,9 +269,9 @@ def _stuck_reader(monkeypatch):
 def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
     release, calls = _stuck_reader(monkeypatch)
     first = gpu.observe_gpu(0, timeout=0.05)
-    assert first.data is None and first.error == "NVML did not answer within 0.05 s"
+    assert first.data is None and first.error == "GPU reading did not finish within 0.05 s"
     second = gpu.observe_gpu(0, timeout=0.05)
-    assert second.error == "an earlier NVML read has not returned"
+    assert second.error == "an earlier GPU reading has not returned"
     assert calls == [0]  # no second thread was stranded
 
     release.set()
@@ -270,8 +290,22 @@ def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
         caller.join(2)
     assert calls == [0]
     assert len(results) == 4 and all(r.data is None for r in results)
-    assert gpu.observe_gpu(0, timeout=0.05).error == "an earlier NVML read has not returned"
+    assert gpu.observe_gpu(0, timeout=0.05).error == "an earlier GPU reading has not returned"
     assert calls == [0]
+    release.set()
+
+
+def test_a_joining_caller_waits_only_until_the_shared_deadline(monkeypatch):
+    import time
+
+    release, _ = _stuck_reader(monkeypatch)
+    first = threading.Thread(target=lambda: gpu.observe_gpu(0, timeout=0.3))
+    first.start()
+    time.sleep(0.2)
+    started = time.monotonic()
+    joined = gpu.observe_gpu(0, timeout=5)
+    assert joined.data is None and time.monotonic() - started < 0.5
+    first.join(2)
     release.set()
 
 

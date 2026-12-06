@@ -43,7 +43,7 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
         if count == 0:
             return None
         if not 0 <= index < count:
-            raise LookupError(f"GPU index {index} was not reported")
+            raise _MissingIndex(index)
         handle = nvml.nvmlDeviceGetHandleByIndex(index)
         mem = nvml.nvmlDeviceGetMemoryInfo(handle, nvml.nvmlMemory_v2)
         name = nvml.nvmlDeviceGetName(handle)
@@ -63,23 +63,62 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
             pass
 
 
-class _Read:
-    """One NVML read on its own daemon thread."""
+class _MissingIndex(Exception):
+    """NVML lists GPUs, but not the selected index."""
 
-    def __init__(self, key, read: Callable[[], Optional[dict]]):
+
+def _error_text(exc: BaseException) -> str:
+    """An exception as its class name, such as ``NVMLError_DriverNotLoaded``.
+
+    Never its message: a dependency's message can carry a path into the audit
+    log (#50), and formatting an NVML error can call into the driver again.
+    """
+    return type(exc).__name__
+
+
+def _collect(index: int, nvml) -> Observation[list[dict]]:
+    """The whole GPU reading, run on the worker thread.
+
+    NVML first; ``nvidia-smi`` when NVML fails for any reason but a missing
+    index or a driver timeout, which ``nvidia-smi`` would only repeat.
+    """
+    scope = f"gpu:index={index}"
+    try:
+        row = _nvml_row(index, nvml)
+    except _MissingIndex:
+        return Observation(None, "nvml", error=f"GPU index {index} was not reported",
+                           scope=scope)
+    except Exception as exc:
+        if _error_text(exc) == "NVMLError_Timeout":
+            return Observation(None, "nvml", error="NVML reported a driver timeout",
+                               scope=scope)
+        fallback = _observe_smi(index, _run)
+        if fallback.known:
+            return fallback
+        return Observation(None, "nvml+nvidia-smi", scope=scope,
+                           error=f"NVML: {_error_text(exc)}; {fallback.error}")
+    return Observation([row] if row else [], "nvml", scope=scope)
+
+
+class _Read:
+    """One GPU reading on its own daemon thread, due by ``deadline``."""
+
+    def __init__(self, key, collect: Callable[[], Observation], timeout: float, scope: str):
         self.key = key
-        self.started = time.monotonic()
+        self.timeout = timeout
+        self.deadline = time.monotonic() + timeout
         self.done = threading.Event()
-        self.row: Optional[dict] = None
-        self.exc: Optional[BaseException] = None
-        threading.Thread(target=self._run, args=(read,), name="vram-mcp-nvml",
+        self.observation: Optional[Observation] = None
+        self._scope = scope
+        threading.Thread(target=self._run, args=(collect,), name="vram-mcp-gpu",
                          daemon=True).start()
 
-    def _run(self, read):
+    def _run(self, collect):
         try:
-            self.row = read()
-        except BaseException as exc:  # re-raised on each waiting caller's thread
-            self.exc = exc
+            self.observation = collect()
+        except Exception as exc:  # a defect in collection, not a reading
+            self.observation = Observation(None, "nvml", scope=self._scope,
+                                           error=f"GPU reading failed: {_error_text(exc)}")
         finally:
             self.done.set()
 
@@ -88,36 +127,28 @@ _reads = threading.Lock()
 _current: Optional[_Read] = None
 
 
-def _bounded(key, read: Callable[[], Optional[dict]], timeout: float) -> Optional[dict]:
-    """``read()`` on a worker thread; ``TimeoutError`` past ``timeout``.
+def _bounded(key, collect: Callable[[], Observation], timeout: float,
+             scope: str) -> Observation:
+    """``collect()`` on a worker thread, answered by its deadline.
 
-    At most one read runs at a time: a caller joins the one in flight for
-    the same ``key`` rather than starting another. A read that misses its
-    deadline is abandoned, not killed (Python can't interrupt a thread in a
-    driver call), and until it returns, callers raise at once, so a stalled
-    driver strands one thread, not one per call.
+    At most one reading runs at a time. A caller joins the one in flight for
+    the same ``key`` and shares its deadline and its (immutable) result. A
+    reading that misses its deadline is abandoned, not killed (Python can't
+    interrupt a thread in a driver call); until it returns, callers are
+    answered at once, so a stalled driver strands one thread, not one per call.
     """
     global _current
     with _reads:
         job = _current
-        if job is not None and not job.done.is_set():
-            if job.key != key or time.monotonic() - job.started >= timeout:
-                raise TimeoutError("an earlier NVML read has not returned")
-        else:
-            job = _current = _Read(key, read)
-    if not job.done.wait(timeout):
-        raise TimeoutError(f"NVML did not answer within {timeout:g} s")
-    if job.exc is not None:
-        raise job.exc
-    return job.row
-
-
-def _error_text(exc: BaseException) -> str:
-    """An exception as fixed text: NVML's own message, such as "Driver Not
-    Loaded", or else the class name, so no path reaches the audit log (#50)."""
-    if any(cls.__name__ == "NVMLError" for cls in type(exc).__mro__):
-        return str(exc) or type(exc).__name__
-    return type(exc).__name__
+        if job is None or job.done.is_set():
+            job = _current = _Read(key, collect, timeout, scope)
+        elif job.key != key or time.monotonic() >= job.deadline:
+            return Observation(None, "nvml", scope=scope,
+                               error="an earlier GPU reading has not returned")
+    if not job.done.wait(max(0.0, job.deadline - time.monotonic())):
+        return Observation(None, "nvml", scope=scope,
+                           error=f"GPU reading did not finish within {job.timeout:g} s")
+    return job.observation
 
 # The fields we request, in order, from nvidia-smi.
 _QUERY_FIELDS = "index,uuid,name,memory.total,memory.used,memory.free"
@@ -180,20 +211,8 @@ def observe_gpu(
     """
     if runner is not None:
         return _observe_smi(index, runner)
-    scope = f"gpu:index={index}"
-    try:
-        row = _bounded((index, id(nvml)), lambda: _nvml_row(index, nvml), timeout)
-    except (TimeoutError, LookupError) as exc:
-        return Observation(None, "nvml", error=str(exc), scope=scope)
-    except Exception as exc:
-        # An unusable binding (the legacy ``pynvml`` package lacks
-        # nvmlMemory_v2), no driver, or no permission: nvidia-smi may work.
-        fallback = _observe_smi(index, _run)
-        if fallback.known:
-            return fallback
-        return Observation(None, "nvml+nvidia-smi", scope=scope,
-                           error=f"NVML: {_error_text(exc)}; {fallback.error}")
-    return Observation([row] if row else [], "nvml", scope=scope)
+    return _bounded((index, id(nvml)), lambda: _collect(index, nvml), timeout,
+                    f"gpu:index={index}")
 
 
 def _observe_smi(index: int, run: Callable[..., str]) -> Observation[list[dict]]:
