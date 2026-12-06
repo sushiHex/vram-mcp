@@ -1,6 +1,9 @@
 """Tests for vram_mcp.gpu — pure, no mcp / real GPU needed."""
 
 import subprocess
+import threading
+
+import pytest
 
 from vram_mcp import gpu
 
@@ -100,7 +103,12 @@ def test_observe_gpu_reports_missing_selected_index():
 
 
 def _no_nvml(index, nvml=None):
-    raise gpu._NvmlUnavailable("NVML Shared Library Not Found")
+    raise OSError(r"C:\Users\someone\secret\nvml.dll: cannot load")
+
+
+@pytest.fixture(autouse=True)
+def _no_read_in_flight(monkeypatch):
+    monkeypatch.setattr(gpu, "_current", None)
 
 
 def test_gpu_status_default_runner_no_nvidia_smi(monkeypatch):
@@ -118,8 +126,9 @@ class _FakeNvml:
 
     nvmlMemory_v2 = object()
 
-    def __init__(self, count=1):
+    def __init__(self, count=1, used=9866 * 1024 * 1024, free=14459 * 1024 * 1024):
         self.count = count
+        self.used, self.free = used, free
         self.shutdowns = 0
 
     def nvmlInit(self):
@@ -136,10 +145,9 @@ class _FakeNvml:
 
     def nvmlDeviceGetMemoryInfo(self, handle, version):
         assert version is self.nvmlMemory_v2
-        mib = 1024 * 1024
 
         class Memory:
-            total, used, free = 24576 * mib, 9866 * mib, 14459 * mib
+            total, used, free = 24576 * 1024 * 1024, self.used, self.free
         return Memory
 
     def nvmlDeviceGetName(self, handle):
@@ -160,10 +168,22 @@ def test_observe_gpu_reads_nvml_in_process():
     assert fake.shutdowns == 1
 
 
+def test_nvml_partial_mib_round_toward_less_headroom():
+    mib = 1024 * 1024
+    fake = _FakeNvml(used=9852 * mib + mib // 3, free=14473 * mib + 2 * mib // 3)
+    row = gpu.observe_gpu(0, nvml=fake).data[0]
+    assert (row["used_mb"], row["free_mb"]) == (9853, 14473)
+
+
 def test_observe_gpu_reports_an_index_nvml_lacks():
     observation = gpu.observe_gpu(1, nvml=_FakeNvml(count=1))
     assert observation.data is None
     assert observation.error == "GPU index 1 was not reported"
+
+
+def test_observe_gpu_reads_no_gpus_as_a_known_empty_list():
+    observation = gpu.observe_gpu(0, nvml=_FakeNvml(count=0))
+    assert observation.known and observation.data == []
 
 
 def test_observe_gpu_falls_back_to_nvidia_smi_without_nvml(monkeypatch):
@@ -174,7 +194,19 @@ def test_observe_gpu_falls_back_to_nvidia_smi_without_nvml(monkeypatch):
     assert observation.data[0]["uuid"] == "GPU-4090"
 
 
-def test_observe_gpu_names_both_failures(monkeypatch):
+def test_a_legacy_pynvml_without_v2_memory_falls_back_to_nvidia_smi(monkeypatch):
+    class Legacy(_FakeNvml):
+        def __getattribute__(self, name):
+            if name == "nvmlMemory_v2":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: FAKE_CSV)
+    observation = gpu.observe_gpu(0, nvml=Legacy())
+    assert observation.known and observation.source == "nvidia-smi"
+
+
+def test_observe_gpu_names_both_failures_without_their_paths(monkeypatch):
     def missing(cmd, timeout=5):
         raise FileNotFoundError
 
@@ -182,14 +214,22 @@ def test_observe_gpu_names_both_failures(monkeypatch):
     monkeypatch.setattr(gpu, "_run", missing)
     observation = gpu.observe_gpu(0)
     assert observation.data is None and observation.source == "nvml+nvidia-smi"
-    assert observation.error == (
-        "NVML: NVML Shared Library Not Found; nvidia-smi not found")
+    assert observation.error == "NVML: OSError; nvidia-smi not found"
 
 
-def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
-    import threading
+def test_nvml_errors_keep_their_fixed_message():
+    class NVMLError(Exception):
+        pass
 
-    monkeypatch.setattr(gpu, "_stalled", None)
+    class NVMLError_DriverNotLoaded(NVMLError):
+        def __str__(self):
+            return "Driver Not Loaded"
+
+    assert gpu._error_text(NVMLError_DriverNotLoaded()) == "Driver Not Loaded"
+    assert gpu._error_text(OSError(r"C:\secret\path")) == "OSError"
+
+
+def _stuck_reader(monkeypatch):
     release = threading.Event()
     calls = []
 
@@ -203,6 +243,11 @@ def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
 
     monkeypatch.setattr(gpu, "_nvml_row", stuck)
     monkeypatch.setattr(gpu, "_run", smi)
+    return release, calls
+
+
+def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
+    release, calls = _stuck_reader(monkeypatch)
     first = gpu.observe_gpu(0, timeout=0.05)
     assert first.data is None and first.error == "NVML did not answer within 0.05 s"
     second = gpu.observe_gpu(0, timeout=0.05)
@@ -210,8 +255,24 @@ def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
     assert calls == [0]  # no second thread was stranded
 
     release.set()
-    gpu._stalled.join(1)
+    assert gpu._current.done.wait(1)
     assert gpu.observe_gpu(0, timeout=1).known
+
+
+def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
+    release, calls = _stuck_reader(monkeypatch)
+    results = []
+    callers = [threading.Thread(target=lambda: results.append(gpu.observe_gpu(0, timeout=0.2)))
+               for _ in range(4)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(2)
+    assert calls == [0]
+    assert len(results) == 4 and all(r.data is None for r in results)
+    assert gpu.observe_gpu(0, timeout=0.05).error == "an earlier NVML read has not returned"
+    assert calls == [0]
+    release.set()
 
 
 def test_max_free_mb():
