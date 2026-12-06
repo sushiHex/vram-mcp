@@ -88,6 +88,16 @@ def _pci_bus_id(nvml, handle) -> Optional[str]:
         return None
 
 
+def pci_bus_id(device_index: int = 0, *, nvml=None) -> Optional[str]:
+    """The device's PCI bus ID, or ``None`` if NVML can't say."""
+    if nvml is None:
+        try:
+            nvml = _default_nvml()
+        except Exception:
+            return None
+    return _with_device(nvml, device_index, _pci_bus_id, None)
+
+
 def nvml_processes(device_index: int = 0, *, nvml=None) -> list[dict]:
     """Every process holding VRAM on this GPU: compute AND graphics contexts.
 
