@@ -29,9 +29,10 @@ class OllamaClient:
     """Thin client over the Ollama REST API used for VRAM management.
 
     Only the endpoints needed to see, size and evict resident models are
-    wired up: ``/api/ps`` (list loaded), ``/api/tags`` (on-disk sizes), and
-    ``/api/generate`` with a ``keep_alive`` of ``0`` (unload) or a duration
-    (warm/pin).
+    wired up: ``/api/ps`` (list loaded), ``/api/tags`` (on-disk sizes),
+    ``/api/show`` (architecture metadata), and ``/api/generate`` with a
+    ``keep_alive`` of ``0`` (unload) or a duration (warm/pin), each verified
+    through :meth:`change_residency`.
     """
 
     def __init__(
@@ -218,49 +219,3 @@ class OllamaClient:
                 "resident": observed_resident, **timing, **_offload(row),
                 "observations": {"ollama": reading.metadata()} if reading else {},
                 "detail": error or "Ollama acknowledged the request, but residency could not be verified"}
-
-    def tags(self) -> dict:
-        """``{model_name: size_mb}`` from ``/api/tags`` (on-disk sizes).
-
-        Disk size approximates VRAM need — close enough to decide whether a
-        warm plausibly fits, never precise enough to be authoritative. ``{}``
-        on any failure, so callers must treat a missing entry as "unknown"
-        rather than "zero".
-        """
-        payload = self._get_json("/api/tags")
-        if not isinstance(payload, dict):
-            return {}
-        sizes: dict = {}
-        for row in payload.get("models") or []:
-            if not isinstance(row, dict):
-                continue
-            name = row.get("name")
-            if not name:
-                continue
-            size_mb = bytes_to_mb(row.get("size"))
-            if size_mb is None:
-                continue
-            sizes[name] = size_mb
-        return sizes
-
-    def _generate(self, model: str, keep_alive) -> bool:
-        """POST an empty generate with a ``keep_alive`` to load/unload a model."""
-        payload = {
-            "model": model,
-            "prompt": "",
-            "keep_alive": keep_alive,
-            "stream": False,
-        }
-        try:
-            resp = self._post_generate(payload)
-        except requests.RequestException:
-            return False
-        return 200 <= resp.status_code < 300
-
-    def unload(self, model: str) -> bool:
-        """Evict ``model`` from VRAM now (``keep_alive=0``). True on 2xx."""
-        return self._generate(model, 0)
-
-    def warm(self, model: str, keep_alive: str = "5m") -> bool:
-        """Load/pin ``model`` for ``keep_alive`` (e.g. ``"5m"``). True on 2xx."""
-        return self._generate(model, keep_alive)

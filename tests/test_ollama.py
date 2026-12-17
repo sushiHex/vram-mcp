@@ -68,9 +68,8 @@ def test_residency_changes_outwait_a_slow_load_but_connect_fast():
     client = OllamaClient(session=session)
 
     client.change_residency("llama3", 0, resident=False)
-    client.warm("llama3")
 
-    assert [call["timeout"] for call in session.post_calls] == [(10, 110)] * 2
+    assert [call["timeout"] for call in session.post_calls] == [(10, 110)]
     assert session.get_calls[0]["timeout"] == 10
 
 
@@ -212,90 +211,26 @@ def test_ps_http_error_returns_empty():
     assert OllamaClient(session=session).ps() == []
 
 
-def test_tags_returns_model_sizes():
+def test_observe_tags_reports_canonical_sizes_and_skips_unknown_ones():
     payload = {"models": [
-        {"name": "llama3:8b", "size": 4 * 1024 * 1024 * 1024},
-        {"name": "qwen3:32b", "size": 20 * 1024 * 1024 * 1024},
-    ]}
-    session = FakeSession(get_response=FakeResponse(200, payload))
-    client = OllamaClient(session=session)
-    tags = client.tags()
-    assert tags["llama3:8b"] == 4096
-    assert tags["qwen3:32b"] == 20480
-    assert session.get_calls[0]["url"] == "http://127.0.0.1:11434/api/tags"
-
-
-def test_tags_transport_error_returns_empty():
-    session = FakeSession(raise_on="get")
-    assert OllamaClient(session=session).tags() == {}
-
-
-def test_tags_http_error_returns_empty():
-    session = FakeSession(get_response=FakeResponse(500, {}))
-    assert OllamaClient(session=session).tags() == {}
-
-
-def test_tags_missing_models_key_returns_empty():
-    session = FakeSession(get_response=FakeResponse(200, {}))
-    assert OllamaClient(session=session).tags() == {}
-
-
-def test_tags_skips_nameless_rows():
-    payload = {"models": [{"size": 1024}, {"name": "a", "size": 1048576}]}
-    session = FakeSession(get_response=FakeResponse(200, payload))
-    assert OllamaClient(session=session).tags() == {"a": 1}
-
-
-def test_tags_skips_unknown_sizes_and_non_dict_rows():
-    payload = {"models": [
-        "not-a-dict",
+        {"name": "llama3:8b", "size": 4 * 1024**3},
+        {"name": "phi4", "size": 2 * 1024**2},
         {"name": "nosize"},
         {"name": "garbage", "size": "big"},
-        {"name": "ok", "size": 2 * 1024 * 1024},
     ]}
     session = FakeSession(get_response=FakeResponse(200, payload))
-    assert OllamaClient(session=session).tags() == {"ok": 2}
+    reading = OllamaClient(base_url="http://host:11434/", session=session).observe_tags()
+    assert reading.known and reading.data == {"llama3:8b": 4096, "phi4:latest": 2}
+    assert session.get_calls[0]["url"] == "http://host:11434/api/tags"
 
 
-def test_unload_posts_keep_alive_zero_and_returns_true():
-    session = FakeSession(post_response=FakeResponse(200))
-    client = OllamaClient(session=session)
-    assert client.unload("llama3") is True
+@pytest.mark.parametrize("response", [
+    FakeResponse(500, {}),
+    FakeResponse(200, {}),
+    FakeResponse(200, {"models": [{"size": 1024}]}),
+    FakeResponse(200, {"models": ["not-a-dict"]}),
+])
+def test_observe_tags_failure_is_unknown_not_empty(response):
+    reading = OllamaClient(session=FakeSession(get_response=response)).observe_tags()
+    assert reading.known is False and reading.data is None
 
-    call = session.post_calls[0]
-    assert call["url"] == "http://127.0.0.1:11434/api/generate"
-    assert call["json"]["model"] == "llama3"
-    assert call["json"]["keep_alive"] == 0
-    assert call["json"]["prompt"] == ""
-    assert call["json"]["stream"] is False
-
-
-def test_warm_posts_keep_alive_duration_and_returns_true():
-    session = FakeSession(post_response=FakeResponse(200))
-    client = OllamaClient(session=session)
-    assert client.warm("llama3") is True
-    assert session.post_calls[0]["json"]["keep_alive"] == "5m"
-
-
-def test_warm_custom_keep_alive():
-    session = FakeSession(post_response=FakeResponse(200))
-    client = OllamaClient(session=session)
-    assert client.warm("llama3", keep_alive="1h") is True
-    assert session.post_calls[0]["json"]["keep_alive"] == "1h"
-
-
-def test_unload_non_2xx_returns_false():
-    session = FakeSession(post_response=FakeResponse(404))
-    assert OllamaClient(session=session).unload("nope") is False
-
-
-def test_warm_transport_error_returns_false():
-    session = FakeSession(raise_on="post")
-    assert OllamaClient(session=session).warm("llama3") is False
-
-
-def test_base_url_trailing_slash_stripped():
-    session = FakeSession(post_response=FakeResponse(200))
-    client = OllamaClient(base_url="http://host:11434/", session=session)
-    client.unload("m")
-    assert session.post_calls[0]["url"] == "http://host:11434/api/generate"

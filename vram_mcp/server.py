@@ -574,7 +574,7 @@ def _ensure_free_impl(gb: float, force: bool, by: str) -> dict:
     try:
         nonblank_text(by, "by")
         result = core.ensure_free(
-            gb, _gpu_reading, _ollama, settle=0.5, force=force,
+            gb, _gpu_reading, _ollama, settle=0.5,
             evict_fn=lambda name: _unload_impl(name, force, by, action="ensure_free"),
         )
     except (ValueError, OSError, TimeoutError) as exc:

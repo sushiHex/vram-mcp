@@ -282,31 +282,28 @@ def warmed(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_active_claims", lambda: ([], True))
     monkeypatch.setattr(server._ollama, "observe_tags",
                         lambda: Observation({"m:latest": 4000}, "sizes"))
-    unloads = []
-    monkeypatch.setattr(server._ollama, "unload", lambda *a, **k: unloads.append((a, k)) or True)
     # change_residency binds time.monotonic as a default argument, so inject the
     # fake clock (and skip the real sleeps) through the call instead.
     real = server._ollama.change_residency
     monkeypatch.setattr(server._ollama, "change_residency", lambda *a, **k: real(
         *a, clock=session.clock, sleep=lambda _: None,
         wall=lambda: _T0 - timedelta(seconds=40), **k))
-    return session, events, unloads
+    return session, events
 
 
 def test_warm_with_a_partial_fit_still_succeeds_without_a_retry_or_unload(warmed):
-    session, _events, unloads = warmed
+    session, _events = warmed
     result = server._warm_impl("m", "5m", "tester", False)
     assert result["outcome"] == "succeeded" and result["ok"] is True
     assert result["partial_fit"] is True
     assert result["offloaded_mb"] == 3_000
     assert "partial fit: 3000 MB of the model is outside VRAM" in result["detail"]
     assert len(session.post_calls) == 1
-    assert unloads == []
     assert all(call["json"]["keep_alive"] != 0 for call in session.post_calls)
 
 
 def test_a_sub_megabyte_spill_reads_as_under_1_mb(warmed):
-    session, _events, _unloads = warmed
+    session, _events = warmed
     session.ps_readings = [[_row(10_000 * _MIB, 10_000 * _MIB - 4096, name="m:latest")]]
     result = server._warm_impl("m", "5m", "tester", False)
     assert result["partial_fit"] is True and result["offloaded_mb"] == 0
@@ -314,7 +311,7 @@ def test_a_sub_megabyte_spill_reads_as_under_1_mb(warmed):
 
 
 def test_warm_without_a_partial_fit_adds_no_partial_fit_text(warmed):
-    session, _events, _unloads = warmed
+    session, _events = warmed
     session.ps_readings = [[_row(4_000 * _MIB, 4_000 * _MIB, name="m:latest")]]
     result = server._warm_impl("m", "5m", "tester", False)
     assert result["partial_fit"] is False and result["offloaded_mb"] == 0
@@ -322,7 +319,7 @@ def test_warm_without_a_partial_fit_adds_no_partial_fit_text(warmed):
 
 
 def test_the_warm_audit_event_records_the_partial_fit_and_timing(warmed):
-    _session, events, _unloads = warmed
+    _session, events = warmed
     server._warm_impl("m", "5m", "tester", False)
     (event,) = audit.read_events(path=events)
     assert event["type"] == "action" and event["action"] == "warm"
@@ -336,7 +333,7 @@ def test_the_warm_audit_event_records_the_partial_fit_and_timing(warmed):
 
 
 def test_the_warm_audit_event_carries_no_null_fields_and_no_error_text(warmed):
-    _session, events, _unloads = warmed
+    _session, events = warmed
     server._warm_impl("m", "5m", "tester", False)
     raw = events.read_text(encoding="utf-8")
     (event,) = [json.loads(line) for line in raw.splitlines() if line.strip()]

@@ -273,7 +273,7 @@ def pressure(gpus: list[dict], loaded: list[dict], process_table: list[dict],
 
 def combined_status(
     gpu_status_fn: Callable[[], list[dict]], ollama, *,
-    snapshot_fn=None, nvml_processes_fn=None, procinfo_fn=None, paging_fn=None,
+    snapshot_fn=None, procinfo_fn=None, paging_fn=None,
 ) -> dict:
     """Collect a scoped status view with explicit observation health.
 
@@ -321,7 +321,7 @@ def combined_status(
         "observations": observations,
         "scope": gpu_reading.scope,
     }
-    source = procinfo_fn if procinfo_fn is not None else nvml_processes_fn
+    source = procinfo_fn
     # The source is sampled EXACTLY ONCE, and the same rows feed both
     # consumers, which need DIFFERENT views:
     #   * pressure  -> the FULL table plus the offload entitlements. The Ollama
@@ -569,14 +569,14 @@ def ensure_free(
     settle: float = 0.0,
     sleep: Callable[[float], None] = time.sleep,
     *,
-    snapshot_fn=None, force: bool = False, evict_fn=None,
+    evict_fn: Callable[[str], dict],
 ) -> dict:
     """Evict largest models until the selected GPU reaches the requested headroom.
 
-    Recheck protection for each candidate. Production callers supply evict_fn
-    to transact the decision and verify the result through the shared operation
-    protocol. HTTP runs outside the ledger lock. Stop on unknown capacity or an
-    uncertain mutation; a blind retry could interrupt another session's work.
+    ``evict_fn(name)`` makes and reports each eviction: it rechecks protection,
+    transacts the decision and verifies the result through the shared operation
+    protocol, outside the ledger lock. Stop on unknown capacity or an uncertain
+    mutation; a blind retry could interrupt another session's work.
     """
     if isinstance(target_gb, bool) or not isinstance(target_gb, (int, float)) or not math.isfinite(target_gb) or target_gb <= 0:
         raise ValueError("gb must be a positive finite number")
@@ -632,16 +632,7 @@ def ensure_free(
         name = m["name"]
         if not name:
             continue
-        if snapshot_fn is not None and not force and evict_fn is None:
-            protected, detail = is_protected(name, snapshot_fn())
-            if protected:
-                declined.append({"name": name, **detail})
-                continue
-        if evict_fn is not None:
-            outcome = evict_fn(name)
-        else:
-            ok = ollama.unload(name)
-            outcome = {"model": name, "ok": ok, "outcome": "succeeded" if ok else "failed"}
+        outcome = evict_fn(name)
         attempts.append(outcome)
         if outcome["outcome"] == "refused":
             declined.append({"name": name, **outcome})
