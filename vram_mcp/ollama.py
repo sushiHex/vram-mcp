@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
 from typing import Optional
 
 import requests
 
-from ._util import bytes_to_mb, iso
+from ._util import bytes_to_mb, iso, utc_now
 from .observations import Observation
 from .models import canonical_model
 
@@ -143,7 +142,7 @@ class OllamaClient:
     def change_residency(self, model: str, keep_alive, *, resident: bool,
                          num_ctx: Optional[int] = None, timeout=None,
                          attempts: int = 3, sleep=time.sleep, clock=time.monotonic,
-                         wall=lambda: datetime.now(timezone.utc)) -> dict:
+                         wall=utc_now) -> dict:
         """Send once; reconcile with bounded reads, never blindly retry a POST.
 
         A timeout may have changed the server. For warm, residency alone cannot
@@ -238,7 +237,7 @@ class OllamaClient:
             name = row.get("name")
             if not name:
                 continue
-            size_mb = bytes_to_mb(row.get("size"), default=None)
+            size_mb = bytes_to_mb(row.get("size"))
             if size_mb is None:
                 continue
             sizes[name] = size_mb

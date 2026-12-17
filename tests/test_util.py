@@ -249,6 +249,26 @@ def test_append_jsonl_capped_prunes_to_last_n(tmp_path):
     assert [r["i"] for r in _util.read_jsonl(p)] == [5, 6, 7, 8, 9]
 
 
+def test_append_jsonl_capped_prune_drops_unparsable_lines(tmp_path):
+    p = tmp_path / "e.jsonl"
+    p.write_text('{"i":0}\nGARBAGE\n{"i":1}\n')
+    _util.append_jsonl_capped(p, {"i": 2}, cap=3)
+    assert p.read_text().splitlines() == ['{"i": 0}', '{"i": 1}', '{"i": 2}']
+
+
+def test_append_jsonl_capped_leaves_a_file_under_the_cap_untouched(tmp_path):
+    p = tmp_path / "e.jsonl"
+    p.write_text('{"i":0}\n')
+    _util.append_jsonl_capped(p, {"i": 1}, cap=5)
+    assert p.read_text() == '{"i":0}\n{"i": 1}\n'
+
+
+def test_bytes_to_mb_reports_unreadable_sizes_as_none():
+    assert _util.bytes_to_mb("garbage") is None
+    assert _util.bytes_to_mb(None) is None
+    assert _util.bytes_to_mb(300 * 1024**2) == 300
+
+
 def test_read_jsonl_skips_bad_lines(tmp_path):
     p = tmp_path / "e.jsonl"
     p.write_text('{"a":1}\nGARBAGE\n{"a":2}\n')

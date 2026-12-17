@@ -21,11 +21,10 @@ import threading
 import time
 from typing import Callable, Optional
 
-from ._util import bytes_to_mb
+from ._util import BYTES_PER_MB, bytes_to_mb
 from .observations import Observation
 
 NVML_TIMEOUT_SECONDS = 5.0
-_MIB = 1024 * 1024
 
 
 def _nvml_row(index: int, nvml=None) -> Optional[dict]:
@@ -54,7 +53,7 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
             "uuid": uuid.decode() if isinstance(uuid, bytes) else uuid,
             "name": name.decode() if isinstance(name, bytes) else name,
             "total_mb": bytes_to_mb(mem.total),
-            "used_mb": -(-mem.used // _MIB),
+            "used_mb": -(-mem.used // BYTES_PER_MB),
             "free_mb": bytes_to_mb(mem.free),
         }
     finally:

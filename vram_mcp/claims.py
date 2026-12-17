@@ -13,13 +13,13 @@ import hashlib
 import math
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
 from ._util import (
     STATE_DIR, locked as _locked, iso as _iso, parse_iso as _parse_iso,
-    save_json_atomic, _try_lock, _unlock,
+    save_json_atomic, utc_now as _default_now, _try_lock, _unlock,
 )
 from .models import canonical_model
 from .validation import nonblank_text, positive_gb, positive_ttl_seconds
@@ -37,10 +37,6 @@ _RETRY_MEMORY_SECONDS = 24 * 60 * 60
 _EVICTION_KINDS = {"unload", "ensure_free"}
 _DEFAULT_SCOPE = "gpu:index=0"
 _OPERATION_LOCKS: dict[str, int] = {}
-
-
-def _default_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _expires_at(now: datetime, ttl_seconds: int) -> datetime:
@@ -330,7 +326,7 @@ def _canonical_record(record: dict) -> dict | None:
     return {**record, "model": model}
 
 
-def _claim_view(record: dict) -> dict | None:
+def claim_view(record: dict) -> dict | None:
     """Return a claim entry, preserving protection when fields are malformed."""
     canonical = _canonical_record(record)
     if canonical is None:
@@ -560,7 +556,7 @@ def list_coordination(
                 continue
             if target is not None and canonical.get("model") != target:
                 continue
-            view = _claim_view(canonical)
+            view = claim_view(canonical)
             if view is not None:
                 active_claims.append(view)
         operations = []
@@ -612,7 +608,7 @@ def begin_operation(
             if kind in _EVICTION_KINDS and not force and active_claims:
                 return {"ok": False, "outcome": "refused", "reason": "model_claimed",
                         "model": model,
-                        "claims": [_claim_view(record) for record in active_claims]}
+                        "claims": [claim_view(record) for record in active_claims]}
             fd = _try_operation_lock(path, model)
             if fd is None:
                 return {"ok": False, "outcome": "refused", "reason": "operation_pending",

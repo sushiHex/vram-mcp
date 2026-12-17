@@ -11,7 +11,7 @@ import math
 import time
 from typing import Callable, Optional
 
-from ._util import BYTES_PER_MB, bytes_to_mb as _shared_bytes_to_mb
+from ._util import BYTES_PER_MB, bytes_to_mb
 from .models import canonical_model
 from .observations import Observation
 
@@ -40,12 +40,12 @@ def observe_loaded(ollama) -> Observation[list[dict]]:
     return Observation(ollama.ps(), "ollama:/api/ps")
 
 
-def _loaded_models(ollama=None, *, rows=None) -> list[dict]:
+def _loaded_models(rows) -> list[dict]:
     """Normalize model rows; absent memory readings remain unknown."""
     loaded = []
-    for m in (ollama.ps() if rows is None else rows):
-        size_mb = _shared_bytes_to_mb(m.get("size"))
-        vram_mb = _shared_bytes_to_mb(m.get("size_vram"))
+    for m in rows:
+        size_mb = bytes_to_mb(m.get("size"))
+        vram_mb = bytes_to_mb(m.get("size_vram"))
         context = m.get("context_length")
         loaded.append(
             {
@@ -292,7 +292,7 @@ def combined_status(
     # A status describes one device. Never borrow headroom from another GPU.
     gpus = gpus[:1]
     model_reading = observe_loaded(ollama)
-    loaded = _loaded_models(rows=model_reading.data) if model_reading.known else []
+    loaded = _loaded_models(model_reading.data) if model_reading.known else []
     observations = {"gpu": gpu_reading.metadata(), "ollama": model_reading.metadata()}
     resolved_pids: set = set()
     offloads: dict = {}
@@ -620,7 +620,7 @@ def ensure_free(
 
     # Largest-first so we free the most VRAM with the fewest evictions.
     models = sorted(
-        _loaded_models(rows=reading.data),
+        _loaded_models(reading.data),
         key=lambda m: m["size_vram_mb"] or 0,
         reverse=True,
     )

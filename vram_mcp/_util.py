@@ -31,17 +31,13 @@ def resolve_state_dir(environ) -> Path:
 STATE_DIR = resolve_state_dir(os.environ)
 
 
-def bytes_to_mb(value, default=None) -> Optional[int]:
-    """Best-effort bytes → whole MB; ``default`` on missing/garbage input.
-
-    Callers pick the fallback that matches their contract: ``0`` where a
-    number is always expected (Ollama sizes), ``None`` where "unreported"
-    is meaningful (NVML per-process sizes on Windows/WDDM).
-    """
+def bytes_to_mb(value) -> Optional[int]:
+    """Best-effort bytes → whole MB; ``None`` on missing/garbage input, which
+    callers report as "unreported" rather than as zero."""
     try:
         return int(value) // BYTES_PER_MB
     except (TypeError, ValueError, OverflowError):
-        return default
+        return None
 
 
 def run_capture(cmd: list[str], timeout: int) -> Optional[str]:
@@ -74,7 +70,7 @@ def parse_iso(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def _now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
@@ -234,10 +230,9 @@ def load_json(path: Path, default_factory, is_valid):
     return doc
 
 
-def save_json_atomic(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+def _replace(tmp: Path, path: Path) -> None:
+    """``os.replace`` that rides out brief Windows sharing violations; on the
+    final failure it removes ``tmp`` and re-raises."""
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
             os.replace(tmp, path)
@@ -252,14 +247,15 @@ def save_json_atomic(path: Path, data) -> None:
             time.sleep(_REPLACE_RETRY_SLEEP)
 
 
-def read_jsonl(path: Path) -> list:
-    if not path.exists():
-        return []
+def save_json_atomic(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _replace(tmp, path)
+
+
+def _parse_jsonl(text: str) -> list:
     out = []
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -271,26 +267,31 @@ def read_jsonl(path: Path) -> list:
     return out
 
 
+def read_jsonl(path: Path) -> list:
+    try:
+        return _parse_jsonl(path.read_text(encoding="utf-8"))
+    except OSError:
+        return []
+
+
 def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
     """Append one JSON line; if the file then exceeds ``cap`` lines, rewrite it
     to the last ``cap``. Bounded growth, no daemon."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
-    rows = read_jsonl(path)
-    if len(rows) > cap:
-        kept = rows[-cap:]
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
-        for attempt in range(_REPLACE_ATTEMPTS):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == _REPLACE_ATTEMPTS - 1:
-                    try:
-                        os.remove(tmp)
-                    except OSError:
-                        pass
-                    return  # best-effort prune; a failed prune never breaks logging
-                time.sleep(_REPLACE_RETRY_SLEEP)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    # Counting newlines keeps the common append from parsing the whole log;
+    # only a prune, which drops unparsable lines as it goes, parses it.
+    if data.count(b"\n") <= cap:
+        return
+    kept = _parse_jsonl(data.decode("utf-8", errors="replace"))[-cap:]
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
+    try:
+        _replace(tmp, path)
+    except PermissionError:
+        pass  # best-effort prune; a failed prune never breaks logging

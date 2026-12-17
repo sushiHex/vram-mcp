@@ -14,7 +14,10 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ._util import STATE_DIR, append_jsonl_capped, iso, load_json, locked, parse_iso, read_jsonl, save_json_atomic
+from ._util import (
+    STATE_DIR, append_jsonl_capped, iso, load_json, locked, parse_iso, read_jsonl,
+    save_json_atomic, utc_now as _default_now,
+)
 from .models import canonical_model
 
 DEFAULT_EVENTS_PATH = STATE_DIR / "events.jsonl"
@@ -25,10 +28,6 @@ SAMPLE_INTERVAL_SECONDS = 60.0
 _RECENT_ACTION_SECONDS = 10.0
 _HOLDER_KINDS = frozenset({"ollama", "process"})
 _ACTION_OUTCOMES = frozenset({"succeeded", "refused", "failed", "unknown"})
-
-
-def _default_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _canonical_target(target, kind: str):

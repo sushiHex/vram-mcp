@@ -283,12 +283,6 @@ def test_legacy_nvml_attribute_errors_degrade_to_defaults():
     assert nvml_mod.nvml_busy_map([111, 222], nvml=LegacyNvml()) == {111: None, 222: None}
 
 
-def test_b2mb_non_convertible_returns_none():
-    assert nvml_mod._b2mb("garbage") is None
-    assert nvml_mod._b2mb(None) is None
-    assert nvml_mod._b2mb(300 * 1024**2) == 300
-
-
 def test_process_observation_names_its_device_in_either_binding_form():
     fake = FakeNvml()
     assert nvml_mod.observe_processes(0, nvml=fake).device == "00000000:2D:00.0"

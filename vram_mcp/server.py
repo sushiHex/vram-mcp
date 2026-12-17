@@ -21,7 +21,7 @@ import re
 import sys
 import threading
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Annotated, Any, Optional, get_args, get_origin, get_type_hints
 
 import anyio.to_thread
@@ -32,7 +32,7 @@ from . import __version__
 from . import claims as _claims
 from . import core
 from . import nvml as _nvml
-from ._util import iso
+from ._util import iso, utc_now
 from .gpu import observe_gpu
 from .models import canonical_model
 from .observations import Observation
@@ -230,12 +230,8 @@ def _stable_claim_entries(records) -> list[dict] | None:
     """Normalize legacy claim records before exposing them through MCP."""
     if records is None:
         return None
-    entries = []
-    for record in records or []:
-        entry = _claims._claim_view(record) if isinstance(record, dict) else None
-        if entry is not None:
-            entries.append(entry)
-    return entries
+    views = (_claims.claim_view(r) for r in records if isinstance(r, dict))
+    return [view for view in views if view is not None]
 
 
 def _as_boundary(value) -> str | None:
@@ -851,20 +847,29 @@ def _ledger_call(verb: str, fn, *args) -> dict:
         return {"error": {"ok": False, "summary": f"{verb} failed: {e}"}}
 
 
+def _ledger_refusal(error: dict, **fields) -> dict:
+    """A ledger fault, in the one shape every claim tool reports it."""
+    return {**error, "outcome": "refused", "model": None, "reason": "ledger_error",
+            "detail": error["summary"], **fields}
+
+
+def _settled(result: dict, refusal_reason: Optional[str], **fields) -> dict:
+    """A ledger answer, succeeded or refused by its own ``ok``."""
+    ok = result["ok"]
+    return {**result, "outcome": "succeeded" if ok else "refused", "model": None,
+            "reason": None if ok else refusal_reason, "detail": None, **fields}
+
+
 def _claim_impl(model: str, owner: str, purpose: str, ttl_seconds: int) -> dict:
     outcome = _ledger_call("Claim", _claims.claim, model, owner, purpose, ttl_seconds)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": None, "expires_at": None}
-    result = outcome["result"]
-    result = {**result, "ok": True, "outcome": "succeeded", "reason": None,
-              "detail": None}
-    model = result["model"]
+        return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None)
+    claimed = outcome["result"]
+    result = _settled({**claimed, "ok": True}, None, model=claimed["model"])
     result["summary"] = (
-        f"Claimed '{model}' for {owner} ({purpose}), expires {result['expires_at']}."
+        f"Claimed '{result['model']}' for {owner} ({purpose}), expires {result['expires_at']}."
     )
-    return {**result, "summary": result["summary"]}
+    return result
 
 
 @mcp.tool()
@@ -888,12 +893,8 @@ def _reserve_impl(gb: float, owner: str, purpose: str, ttl_seconds: int,
         lambda: _claims.reserve(gb, owner, purpose, ttl_seconds, pid=pid),
     )
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": None, "expires_at": None, "gb": None}
-    result = outcome["result"]
-    result.update({"ok": True, "outcome": "succeeded", "model": None,
-                   "reason": None, "detail": None, "gb": gb})
+        return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None, gb=None)
+    result = _settled({**outcome["result"], "ok": True}, None, gb=gb)
     result["summary"] = (
         f"Reserved {gb} GB for {owner} ({purpose}), expires "
         f"{result['expires_at']}. Other sessions' warm() calls will be refused "
@@ -921,16 +922,10 @@ async def reserve(gb: float, owner: str, purpose: str, ttl_seconds: int = 3600,
 def _renew_impl(claim_id: str, ttl_seconds: Optional[int]) -> dict:
     outcome = _ledger_call("Renew", _claims.renew, claim_id, ttl_seconds)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": claim_id, "expires_at": None}
-    result = outcome["result"]
-    result.update({"claim_id": claim_id,
-                   "expires_at": result.get("expires_at"),
-                   "outcome": "succeeded" if result["ok"] else "refused",
-                   "model": None,
-                   "reason": None if result["ok"] else "claim_not_active",
-                   "detail": None})
+        return _ledger_refusal(outcome["error"], claim_id=claim_id, expires_at=None)
+    renewed = outcome["result"]
+    result = _settled(renewed, "claim_not_active", claim_id=claim_id,
+                      expires_at=renewed.get("expires_at"))
     result["summary"] = (
         f"Renewed, expires {result['expires_at']}." if result["ok"]
         else "No such claim (already expired or released?)."
@@ -947,15 +942,8 @@ async def renew(claim_id: str, ttl_seconds: Optional[int] = None) -> RenewResult
 def _release_impl(claim_id: str) -> dict:
     outcome = _ledger_call("Release", _claims.release, claim_id)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": claim_id}
-    result = outcome["result"]
-    result.update({"claim_id": claim_id,
-                   "outcome": "succeeded" if result["ok"] else "refused",
-                   "model": None,
-                   "reason": None if result["ok"] else "claim_not_found",
-                   "detail": None})
+        return _ledger_refusal(outcome["error"], claim_id=claim_id)
+    result = _settled(outcome["result"], "claim_not_found", claim_id=claim_id)
     result["summary"] = "Released." if result["ok"] else "No such claim."
     return result
 
@@ -1028,7 +1016,7 @@ async def history(model: str | None = None, type: str | None = None,
 def _trend_impl(hours: float) -> dict:
     if not isinstance(hours, (int, float)) or not math.isfinite(hours) or not 0 < hours <= 876000:
         return {"ok": False, "outcome": "refused", "summary": "hours must be positive, finite, and at most 876000"}
-    since = iso(datetime.now(timezone.utc) - timedelta(hours=hours))
+    since = iso(utc_now() - timedelta(hours=hours))
     rows = _audit.read_events(type="sample", limit=10_000, since=since, scope=f"gpu:index={_GPU_INDEX}")
     rows.reverse()  # read_events is newest-first; the summarizer needs oldest-first
     summary = _audit.summarize_samples(rows)

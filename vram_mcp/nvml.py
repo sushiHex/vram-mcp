@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from ._util import bytes_to_mb as _shared_bytes_to_mb
+from ._util import bytes_to_mb
 from .observations import Observation
 
 
@@ -22,11 +22,6 @@ def _default_nvml():
     import pynvml
 
     return pynvml
-
-
-def _b2mb(value) -> Optional[int]:
-    """Bytes -> whole MB; ``None`` where "unreported" is meaningful (WDDM)."""
-    return _shared_bytes_to_mb(value, default=None)
 
 
 def _with_device(nvml, device_index, fn, default):
@@ -69,10 +64,10 @@ def nvml_memory(device_index: int = 0, *, nvml=None) -> Optional[dict]:
     def _query(nvml, handle):
         mem = nvml.nvmlDeviceGetMemoryInfo(handle, nvml.nvmlMemory_v2)
         return {
-            "total_mb": _b2mb(mem.total),
-            "used_mb": _b2mb(mem.used),
-            "free_mb": _b2mb(mem.free),
-            "reserved_mb": _b2mb(mem.reserved),
+            "total_mb": bytes_to_mb(mem.total),
+            "used_mb": bytes_to_mb(mem.used),
+            "free_mb": bytes_to_mb(mem.free),
+            "reserved_mb": bytes_to_mb(mem.reserved),
             "uuid": nvml.nvmlDeviceGetUUID(handle),
         }
 
@@ -163,7 +158,7 @@ def observe_processes(
             compute = []
             errors.append(str(exc))
         for p in compute:
-            entry = {"pid": p.pid, "size_mb": _b2mb(p.usedGpuMemory), "kind": "compute"}
+            entry = {"pid": p.pid, "size_mb": bytes_to_mb(p.usedGpuMemory), "kind": "compute"}
             out.append(entry)
             by_pid[p.pid] = entry
         try:
@@ -174,7 +169,7 @@ def observe_processes(
             graphics = []
             errors.append(str(exc))
         for p in graphics:
-            size = _b2mb(p.usedGpuMemory)
+            size = bytes_to_mb(p.usedGpuMemory)
             existing = by_pid.get(p.pid)
             if existing is not None:
                 if existing["size_mb"] is None:
