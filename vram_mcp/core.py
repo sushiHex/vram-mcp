@@ -12,6 +12,7 @@ import time
 from typing import Callable, Optional
 
 from ._util import BYTES_PER_MB, bytes_to_mb
+from .claims import LEDGER_ERRORS
 from .models import canonical_model
 from .observations import Observation
 
@@ -306,7 +307,7 @@ def combined_status(
         try:
             snap = snapshot_fn(correlate=bool(loaded))
             observations["coordination"] = Observation(True, coordination_source).metadata()
-        except (OSError, ValueError, TimeoutError) as exc:
+        except LEDGER_ERRORS as exc:
             observations["coordination"] = Observation(
                 None, coordination_source, error=str(exc)).metadata()
         if snap is not None:
@@ -587,29 +588,23 @@ def ensure_free(
             rows = reading
         return rows[0].get("free_mb") if rows else None
 
-    free = current_free()
-    if free is not None and free >= target_mb:
-        return {
-            "ok": True,
-            "already_free": True,
-            "free_mb": free,
-            "unloaded": [],
-            "declined": [],
-            "target_mb": target_mb,
-            "outcome": "succeeded", "observations": observations,
-        }
+    def report(ok: bool, outcome: str, free_mb: Optional[int], **fields) -> dict:
+        return {"ok": ok, "outcome": outcome, "already_free": False, "free_mb": free_mb,
+                "unloaded": [], "declined": [], "target_mb": target_mb,
+                "observations": observations, **fields}
 
+    free = current_free()
     if free is None:
-        return {"ok": False, "outcome": "unknown", "already_free": False,
-                "free_mb": None, "unloaded": [], "declined": [], "target_mb": target_mb,
-                "observations": observations, "detail": "No GPU capacity reading; no models evicted"}
+        return report(False, "unknown", None,
+                      detail="No GPU capacity reading; no models evicted")
+    if free >= target_mb:
+        return report(True, "succeeded", free, already_free=True)
 
     reading = observe_loaded(ollama)
     observations["ollama"] = reading.metadata()
     if not reading.known:
-        return {"ok": False, "outcome": "unknown", "already_free": False,
-                "free_mb": free, "unloaded": [], "declined": [], "target_mb": target_mb,
-                "observations": observations, "detail": "Ollama residency unavailable; no models evicted"}
+        return report(False, "unknown", free,
+                      detail="Ollama residency unavailable; no models evicted")
 
     # Largest-first so we free the most VRAM with the fewest evictions.
     models = sorted(
@@ -639,17 +634,9 @@ def ensure_free(
             break
 
     ok = free is not None and free >= target_mb
-    return {
-        "ok": ok,
-        "already_free": False,
-        "free_mb": free,
-        "unloaded": unloaded,
-        "declined": declined,
-        "target_mb": target_mb,
-        "outcome": ("succeeded" if ok else "unknown" if free is None or any(
-            a["outcome"] == "unknown" for a in attempts) else "refused" if declined else "failed"),
-        "attempts": attempts, "observations": observations,
-    }
+    outcome = ("succeeded" if ok else "unknown" if free is None or any(
+        a["outcome"] == "unknown" for a in attempts) else "refused" if declined else "failed")
+    return report(ok, outcome, free, unloaded=unloaded, declined=declined, attempts=attempts)
 
 
 def _expires_is_forever(expires_at) -> bool:

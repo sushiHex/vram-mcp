@@ -85,56 +85,46 @@ def observe_processes(
     device lookup, or query failures. Compute and graphics process queries are
     independent; either supported query is enough for a known observation.
     """
-    source = "nvml"
-    scope = gpu_scope(index)
-    no_coverage = {"compute_processes": False, "graphics_processes": False}
+    def unavailable(error: str) -> Observation:
+        return Observation(None, "nvml", error=error, scope=gpu_scope(index), coverage={
+            "compute_processes": False, "graphics_processes": False})
+
     if nvml is None:
         try:
             nvml = _default_nvml()
         except Exception as exc:
-            return Observation(
-                None, source, error=str(exc), scope=scope, coverage=no_coverage,
-            )
+            return unavailable(str(exc))
 
     try:
         nvml.nvmlInit()
     except Exception as exc:
-        return Observation(
-            None, source, error=str(exc), scope=scope, coverage=no_coverage,
-        )
+        return unavailable(str(exc))
     try:
         try:
             handle = nvml.nvmlDeviceGetHandleByIndex(index)
         except Exception as exc:
-            return Observation(
-                None, source, error=str(exc), scope=scope, coverage=no_coverage,
-            )
+            return unavailable(str(exc))
+
+        coverage: dict[str, bool] = {}
+        errors: list[str] = []
+
+        def query(key: str, name: str) -> list:
+            try:
+                rows = getattr(nvml, name)(handle)
+            except Exception as exc:
+                errors.append(str(exc))
+                coverage[key] = False
+                return []
+            coverage[key] = True
+            return rows
 
         out: list[dict] = []
         by_pid: dict[int, dict] = {}
-        query_successes = 0
-        errors: list[str] = []
-        compute_ok = False
-        graphics_ok = False
-        try:
-            compute = nvml.nvmlDeviceGetComputeRunningProcesses_v3(handle)
-            query_successes += 1
-            compute_ok = True
-        except Exception as exc:
-            compute = []
-            errors.append(str(exc))
-        for p in compute:
+        for p in query("compute_processes", "nvmlDeviceGetComputeRunningProcesses_v3"):
             entry = {"pid": p.pid, "size_mb": bytes_to_mb(p.usedGpuMemory), "kind": "compute"}
             out.append(entry)
             by_pid[p.pid] = entry
-        try:
-            graphics = nvml.nvmlDeviceGetGraphicsRunningProcesses_v3(handle)
-            query_successes += 1
-            graphics_ok = True
-        except Exception as exc:
-            graphics = []
-            errors.append(str(exc))
-        for p in graphics:
+        for p in query("graphics_processes", "nvmlDeviceGetGraphicsRunningProcesses_v3"):
             size = bytes_to_mb(p.usedGpuMemory)
             existing = by_pid.get(p.pid)
             if existing is not None:
@@ -142,24 +132,13 @@ def observe_processes(
                     existing["size_mb"] = size
                 continue
             out.append({"pid": p.pid, "size_mb": size, "kind": "graphics"})
-        if query_successes == 0:
+        if not any(coverage.values()):
             detail = "; ".join(error for error in errors if error)
-            return Observation(
-                None, source, error=detail or "NVML process queries failed",
-                scope=scope, coverage=no_coverage,
-            )
-        return Observation(
-            out, source, scope=scope, device=_pci_bus_id(nvml, handle),
-            coverage={
-                "compute_processes": compute_ok,
-                "graphics_processes": graphics_ok,
-            },
-        )
+            return unavailable(detail or "NVML process queries failed")
+        return Observation(out, "nvml", scope=gpu_scope(index),
+                           device=_pci_bus_id(nvml, handle), coverage=coverage)
     except Exception as exc:
-        return Observation(
-            None, source, error=str(exc) or "Invalid NVML process response",
-            scope=scope, coverage=no_coverage,
-        )
+        return unavailable(str(exc) or "Invalid NVML process response")
     finally:
         try:
             nvml.nvmlShutdown()

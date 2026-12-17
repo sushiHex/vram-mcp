@@ -1,20 +1,7 @@
 """Tests for vram_mcp.procinfo — pure, injected readers."""
+from _fakes import fake_winproc as _fake_winproc
 from vram_mcp import procinfo, wddm
 from vram_mcp.observations import Observation
-
-
-def _fake_winproc(monkeypatch, names, cmdlines=None):
-    """Stand in for the ctypes readers; a missing cmdline is a denied process."""
-    cmdlines = cmdlines or {}
-    calls = []
-
-    def command_line(pid):
-        calls.append(pid)
-        return cmdlines.get(pid)
-
-    monkeypatch.setattr(procinfo.winproc, "process_names", lambda: dict(names))
-    monkeypatch.setattr(procinfo.winproc, "command_line", command_line)
-    return calls
 
 
 def test_windows_name_reader_returns_name_and_cmdline_for_requested_pids(monkeypatch):

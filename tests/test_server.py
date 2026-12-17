@@ -387,9 +387,8 @@ def _record_residency(monkeypatch):
 
 
 def test_warm_with_unverifiable_size_is_refused_while_a_reservation_needs_headroom(warm_env):
-    """tags() returns {} on ANY failure, so a timed-out /api/tags makes EVERY
-    model 'size unknown'. A 20 GB model must not sail through an 8 GB
-    reservation on a size nobody read."""
+    """A size missing from /api/tags is unknown, not small. A 20 GB model must
+    not sail through an 8 GB reservation on a size nobody read."""
     calls = _record_residency(warm_env)
     warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({}, "sizes"))
     result = server._warm_impl("qwen3:32b", "5m", "tester", False)

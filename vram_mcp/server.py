@@ -30,6 +30,7 @@ from pydantic import Field
 
 from . import __version__
 from . import claims as _claims
+from .claims import LEDGER_ERRORS
 from . import core
 from . import nvml as _nvml
 from ._util import iso, utc_now
@@ -260,6 +261,13 @@ def _empty_for(annotation) -> Any:
             list: [], dict: {}}.get(get_origin(annotation) or annotation)
 
 
+@functools.cache
+def _schema_fields(schema: type) -> tuple:
+    """A result schema's ``(field, annotation)`` pairs. The schemas use string
+    annotations, so resolving them costs real time; they never change."""
+    return tuple(get_type_hints(schema).items())
+
+
 def _coordination_result(schema: type, result: dict | None = None, **overrides) -> dict:
     """Project a tool's raw result onto exactly the fields ``schema`` declares.
 
@@ -296,7 +304,7 @@ def _coordination_result(schema: type, result: dict | None = None, **overrides) 
     for field in ("claims", "reservations"):
         if field in normalized:
             normalized[field] = _stable_claim_entries(normalized[field])
-    for field, annotation in get_type_hints(schema).items():
+    for field, annotation in _schema_fields(schema):
         if field not in normalized:
             normalized[field] = _empty_for(annotation)
     return normalized
@@ -327,7 +335,7 @@ def _active_claims() -> tuple[list, bool]:
     """Active records plus explicit health for admission and status."""
     try:
         return _claims.list_claims(), True
-    except (TimeoutError, OSError, ValueError):
+    except LEDGER_ERRORS:
         return [], False
 
 
@@ -524,7 +532,7 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
             result = perform(model)
             reason_value = result.get("reason")
             result_reason = reason_value if isinstance(reason_value, str) else None
-        except (ValueError, OSError, TimeoutError) as exc:
+        except LEDGER_ERRORS as exc:
             result = {"ok": False, "outcome": "refused", "detail": str(exc)}
         finally:
             try:
@@ -533,7 +541,7 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
                     reason=result_reason,
                 )
                 slot["expires_at"] = finished.get("expires_at", slot["expires_at"])
-            except (ValueError, OSError, TimeoutError) as exc:
+            except LEDGER_ERRORS as exc:
                 result["coordination_warning"] = f"Operation slot cleanup failed: {exc}"
         if result["outcome"] == "unknown":
             result["pending_until"] = slot["expires_at"]
@@ -543,7 +551,7 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
             pending_until=_as_boundary(result.get("pending_until")),
             retry_count=slot["retry_count"],
         )
-    except (ValueError, OSError, TimeoutError) as exc:
+    except LEDGER_ERRORS as exc:
         return _coordination_result(ResidencyResult, {
             "ok": False, "outcome": "refused", "reason": "coordination_error",
             "detail": str(exc), "summary": f"{kind.capitalize()} refused: {exc}",
@@ -579,7 +587,7 @@ def _ensure_free_impl(gb: float, force: bool, by: str) -> dict:
             gb, _gpu_reading, _ollama, settle=_EVICTION_SETTLE_SECONDS,
             evict_fn=lambda name: _unload_impl(name, force, by, action="ensure_free"),
         )
-    except (ValueError, OSError, TimeoutError) as exc:
+    except LEDGER_ERRORS as exc:
         return _ensure_free_result({
             "ok": False, "outcome": "refused", "reason": "coordination_error",
             "detail": str(exc), "summary": f"Ensure free refused: {exc}",
@@ -823,26 +831,17 @@ async def warm(
 
 
 # ── claim tools ──────────────────────────────────────────────────────────────
-# The ledger can raise on genuinely-contended/odd filesystem states
-# (TimeoutError from a live lock held past the wait window; OSError if the
-# Windows sharing-violation retry in claims._save is exhausted). Those are
-# operational outcomes, not bugs — surface them as structured {ok: false}
-# responses instead of raw tracebacks.
 
 def _ledger_call(verb: str, fn, *args) -> dict:
     """Run a ledger write with the shared failure policy in one place.
 
     Returns ``{"result": <fn's return>}`` on success, or ``{"error": {ok:
-    false, summary}}`` on an OPERATIONAL failure (live-lock timeout,
-    exhausted Windows sharing-violation retries) so every claim tool
-    degrades identically instead of surfacing a raw traceback.
-
-    ValueError joins that list: the ledger rejects arguments it must not
-    persist (``reserve(gb=-8)``), and an MCP caller deserves the same readable
-    ``{ok: false, summary}`` for a bad argument as for a busy lock."""
+    false, summary}}`` on a ``LEDGER_ERRORS`` failure, so every claim tool
+    degrades identically instead of surfacing a raw traceback. A rejected
+    argument (``reserve(gb=-8)``) gets the same readable shape as a busy lock."""
     try:
         return {"result": fn(*args)}
-    except (TimeoutError, OSError, ValueError) as e:
+    except LEDGER_ERRORS as e:
         return {"error": {"ok": False, "summary": f"{verb} failed: {e}"}}
 
 

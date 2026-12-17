@@ -187,10 +187,7 @@ def _try_lock(fd: int) -> None:
     else:
         import fcntl
 
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _unlock(fd: int) -> None:
@@ -221,7 +218,6 @@ def load_json(path: Path, default_factory, is_valid):
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        doc = None
         _quarantine(path)
         return default_factory()
     if not is_valid(doc):

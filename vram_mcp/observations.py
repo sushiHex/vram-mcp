@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Generic, TypeVar
+
+from ._util import utc_now
 
 T = TypeVar("T")
 
@@ -19,7 +20,7 @@ def gpu_scope(index: int) -> str:
 class Observation(Generic[T]):
     data: T | None
     source: str
-    observed_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    observed_at: str = field(default_factory=lambda: utc_now().isoformat())
     error: str | None = None
     scope: str | None = None
     # The physical device a scope resolved to (a PCI bus ID), where known.

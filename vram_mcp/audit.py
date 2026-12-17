@@ -8,7 +8,6 @@ tests).
 """
 from __future__ import annotations
 
-import json
 import math
 import re
 from datetime import datetime, timezone
@@ -145,7 +144,7 @@ def _recent_action_for(target: str, now: datetime, log_path: Path,
             continue
         if e.get("action") not in ("unload", "ensure_free"):
             continue
-        if e.get("outcome") not in ("succeeded", "ok"):
+        if _normalized_outcome(e.get("outcome")) != "succeeded":
             continue
         ts = e.get("ts")
         if not ts:
@@ -159,47 +158,46 @@ def _recent_action_for(target: str, now: datetime, log_path: Path,
     return None
 
 
-def _disappeared_event(holder: dict, now: datetime, log_path: Path,
-                       scope: str | None = None) -> dict:
-    kind = holder["kind"]
-    if kind == "ollama":
-        action = _recent_action_for(holder["target"], now, log_path, scope)
-        if action is not None:
-            event = {"ts": iso(now), "type": "disappeared", "kind": "ollama",
-                    "target": holder["target"], "size_mb": holder.get("size_mb"),
-                    "cause": "self_action", "actor": action.get("actor", "unknown"),
-                    "detail": f"removed by {action.get('actor','unknown')} via {action.get('action')}"}
-            if scope is not None:
-                event["scope"] = scope
-            return event
-        event = {"ts": iso(now), "type": "disappeared", "kind": "ollama",
-                "target": holder["target"], "size_mb": holder.get("size_mb"),
-                "cause": "external",
-                "detail": "no vram-mcp action recorded — Ollama idle-expiry, "
-                          "memory-pressure eviction, or an external unload."}
-        if scope is not None:
-            event["scope"] = scope
-        return event
-    event = {"ts": iso(now), "type": "disappeared", "kind": "process",
-            "target": holder["target"], "size_mb": holder.get("size_mb"),
-            "cause": "unattributed",
-            "detail": "process exited or was killed; vram-mcp cannot observe the cause."}
+def _holder_event(type_: str, holder: dict, now: datetime, scope: str | None,
+                  **fields) -> dict:
+    event = {"ts": iso(now), "type": type_, "kind": holder["kind"],
+             "target": holder["target"], "size_mb": holder.get("size_mb"), **fields}
     if scope is not None:
         event["scope"] = scope
     return event
 
 
-def _valid_baseline_exists(path: Path) -> bool:
-    """True only if ``path`` holds a readable, correctly-shaped baseline.
-    Missing, unreadable, or wrong-shape all count as 'no baseline' -> a fresh
-    first run that must NOT emit appeared/disappeared events."""
-    if not path.exists():
-        return False
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+def _disappeared_event(holder: dict, now: datetime, log_path: Path,
+                       scope: str | None = None) -> dict:
+    if holder["kind"] != "ollama":
+        return _holder_event(
+            "disappeared", holder, now, scope, cause="unattributed",
+            detail="process exited or was killed; vram-mcp cannot observe the cause.")
+    action = _recent_action_for(holder["target"], now, log_path, scope)
+    if action is None:
+        return _holder_event(
+            "disappeared", holder, now, scope, cause="external",
+            detail="no vram-mcp action recorded — Ollama idle-expiry, "
+                   "memory-pressure eviction, or an external unload.")
+    actor = action.get("actor", "unknown")
+    return _holder_event("disappeared", holder, now, scope, cause="self_action",
+                         actor=actor, detail=f"removed by {actor} via {action.get('action')}")
+
+
+def _is_baseline(doc) -> bool:
     return isinstance(doc, dict) and isinstance(doc.get("holders"), dict)
+
+
+def _scope_slot(state: dict, scope: str) -> dict:
+    """Return ``state['scopes'][scope]``, replacing either level with an empty
+    dict when it is missing or not a dict."""
+    scopes = state.get("scopes")
+    if not isinstance(scopes, dict):
+        scopes = state["scopes"] = {}
+    slot = scopes.get(scope)
+    if not isinstance(slot, dict):
+        slot = scopes[scope] = {}
+    return slot
 
 
 def _normalize_holder(holder: dict) -> dict:
@@ -243,15 +241,11 @@ def _baseline_domain(state: dict, scope: str | None,
     """Return a baseline domain and whether it existed before this read."""
     if scope is None:
         return state, default_existed
-    scopes = state.setdefault("scopes", {})
-    if not isinstance(scopes, dict):
-        scopes = {}
-        state["scopes"] = scopes
-    existing = scopes.get(scope)
-    if isinstance(existing, dict) and isinstance(existing.get("holders"), dict):
-        return existing, True
-    domain = {"holders": {}, "observed_at": {}, "initialized_kinds": []}
-    scopes[scope] = domain
+    domain = _scope_slot(state, scope)
+    if _is_baseline(domain):
+        return domain, True
+    domain.clear()
+    domain.update(holders={}, observed_at={}, initialized_kinds=[])
     return domain, False
 
 
@@ -280,9 +274,12 @@ def detect_and_log(current_holders, *, last_seen_path: Path = DEFAULT_LAST_SEEN_
         with locked(last_seen_path):
             now = now_fn()
             source_time = _observation_time(observed_at, now)
-            state_existed = _valid_baseline_exists(last_seen_path)
-            prev = load_json(last_seen_path, lambda: {"holders": {}},
-                             lambda d: isinstance(d, dict) and isinstance(d.get("holders"), dict))
+            # Missing, unreadable or wrong-shape all mean 'no baseline': a
+            # fresh first run that must NOT emit appeared/disappeared events.
+            prev = load_json(last_seen_path, lambda: None, _is_baseline)
+            state_existed = prev is not None
+            if prev is None:
+                prev = {"holders": {}}
             domain, domain_existed = _baseline_domain(prev, scope, state_existed)
             prev_map = _normalize_holder_map(domain["holders"])
             cur_map = {}
@@ -329,14 +326,8 @@ def detect_and_log(current_holders, *, last_seen_path: Path = DEFAULT_LAST_SEEN_
                 if kind in initialized_set:
                     for key, holder in new_for_kind.items():
                         if key not in old_for_kind:
-                            event = {
-                                "ts": iso(now), "type": "appeared", "kind": holder["kind"],
-                                "target": holder["target"], "size_mb": holder.get("size_mb"),
-                                "detail": "now holding VRAM",
-                            }
-                            if scope is not None:
-                                event["scope"] = scope
-                            emitted.append(event)
+                            emitted.append(_holder_event("appeared", holder, now, scope,
+                                                         detail="now holding VRAM"))
 
                 prev_map = {key: h for key, h in prev_map.items()
                             if h.get("kind") != kind}
@@ -394,14 +385,7 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
             if effective_scope is None:
                 sample_state = state
             else:
-                scopes = state.setdefault("scopes", {})
-                if not isinstance(scopes, dict):
-                    scopes = {}
-                    state["scopes"] = scopes
-                sample_state = scopes.setdefault(effective_scope, {})
-                if not isinstance(sample_state, dict):
-                    sample_state = {}
-                    scopes[effective_scope] = sample_state
+                sample_state = _scope_slot(state, effective_scope)
             last = sample_state.get("ts")
             if last:
                 try:

@@ -2,6 +2,8 @@
 
 import requests
 
+from vram_mcp import winproc
+
 
 class FakeResponse:
     """A ``requests`` response: a status code and a JSON body."""
@@ -16,3 +18,18 @@ class FakeResponse:
 
     def json(self):
         return self._json
+
+
+def fake_winproc(monkeypatch, names, cmdlines=None):
+    """Stand in for the ctypes process readers; a missing cmdline is a denied
+    process. Returns the PIDs whose command line was read, in order."""
+    cmdlines = cmdlines or {}
+    calls = []
+
+    def command_line(pid):
+        calls.append(pid)
+        return cmdlines.get(pid)
+
+    monkeypatch.setattr(winproc, "process_names", lambda: dict(names))
+    monkeypatch.setattr(winproc, "command_line", command_line)
+    return calls

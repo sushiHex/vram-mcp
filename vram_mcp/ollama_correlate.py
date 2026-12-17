@@ -23,9 +23,9 @@ so a future Ollama layout change only turns a model's ``busy`` signal into
 "unknown," never breaks anything else.
 
 Because the correlation lives or dies on getting Ollama's TAG NAMING right,
-this module also owns those naming rules as pure helpers — manifest path → tag
-name (:func:`_tag_name_from_manifest_parts`) and bare name → ``:latest``
-(:func:`resolve_tag`) — so no caller has to re-derive them inline.
+this module also owns the manifest path → tag name rule
+(:func:`_tag_name_from_manifest_parts`); ``models.canonical_model`` owns the
+bare name → ``:latest`` rule.
 """
 
 from __future__ import annotations
@@ -121,38 +121,6 @@ def _tag_name_from_manifest_parts(registry_host: str, namespace: str,
     return f"{registry_host}/{namespace}/{name}:{tag}"
 
 
-def resolve_tag(model: str, known) -> Optional[str]:
-    """The key in ``known`` that Ollama would resolve ``model`` to, or ``None``.
-
-    Ollama's naming rule: a tag-less name means the ``:latest`` tag, so
-    ``ollama run llama3.2`` and ``llama3.2:latest`` are the same model. Anything
-    keyed by the names Ollama reports (``/api/tags``, ``/api/ps``) therefore
-    misses on a bare name — verified live: ``tags()['qwen3:32b']`` exists while
-    ``tags().get('qwen3')`` is ``None``. That miss reads as "size unknown",
-    which is how a bare name slipped past ``warm()``'s headroom refusal.
-
-    A name that ALREADY carries a tag never falls back to ``:latest``:
-    ``qwen3:32b`` and ``qwen3:latest`` are different models of different sizes,
-    and a wrong size is worse than an unknown one.
-
-    "Already tagged" is decided from the part after the LAST ``/``, the only
-    place a tag can legally appear — the same name shape
-    :func:`_tag_name_from_manifest_parts` builds. A colon earlier in the name
-    belongs to a registry host's port (``localhost:5000/library/foo``), and
-    reading that as a tag skipped the ``:latest`` fallback for every
-    self-hosted-registry model.
-    """
-    if not model:
-        return None
-    if model in known:
-        return model
-    if ":" not in model.rsplit("/", 1)[-1]:
-        latest = f"{model}:latest"
-        if latest in known:
-            return latest
-    return None
-
-
 def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
     """One manifest-tree walk → model-layer digest → all tag names using it.
 
@@ -166,12 +134,11 @@ def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
     try:
         if not manifests_root.is_dir():
             return {}
-        for manifest_path in manifests_root.rglob("*"):
+        # The layout is exactly four levels deep, so only that depth is walked.
+        for manifest_path in manifests_root.glob("*/*/*/*"):
             if not manifest_path.is_file():
                 continue
             rel = manifest_path.relative_to(manifests_root).parts
-            if len(rel) != 4:
-                continue
             try:
                 doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):

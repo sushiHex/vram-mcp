@@ -6,6 +6,7 @@ exercise integration seams without consulting Ollama, a GPU, or user state.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -227,6 +228,9 @@ def test_unknown_timeout_releases_owner_but_retains_lease_and_blocks_claim(
     client = OllamaClient(
         base_url="http://ollama.test:11434", session=_TimeoutSession(), timeout=0.01,
     )
+    # Skip the real pauses between the failing reconcile reads.
+    monkeypatch.setattr(client, "change_residency",
+                        functools.partial(client.change_residency, sleep=lambda _s: None))
     monkeypatch.setattr(server, "_ollama", client)
 
     result = server._unload_impl("timeout-model", True, "session-a")

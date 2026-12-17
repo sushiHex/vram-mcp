@@ -2,6 +2,7 @@
 
 import json
 
+from _fakes import fake_winproc as _fake_winproc
 from vram_mcp import ollama_correlate as oc
 
 _REAL_DIGEST = "a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f"
@@ -265,11 +266,6 @@ def test_runner_pid_map_ignores_a_runner_whose_digest_matches_no_tag(tmp_path):
 # ------------------------------------------------- windows process listing
 
 
-def _fake_winproc(monkeypatch, names, cmdlines):
-    monkeypatch.setattr(oc.winproc, "process_names", lambda: dict(names))
-    monkeypatch.setattr(oc.winproc, "command_line", lambda pid: cmdlines.get(pid))
-
-
 def test_windows_lists_llama_server_processes_with_cmdlines(monkeypatch):
     cmdline = rf"C:\Ollama\llama-server.exe --model C:\x\blobs\sha256-{_REAL_DIGEST}"
     _fake_winproc(monkeypatch,
@@ -305,55 +301,3 @@ def test_list_llama_server_processes_dispatches_windows_without_timeout(monkeypa
     monkeypatch.setattr(oc, "_list_llama_server_processes_windows",
                         lambda: [{"pid": 1, "cmdline": "x"}])
     assert oc._list_llama_server_processes() == [{"pid": 1, "cmdline": "x"}]
-
-
-# ---- resolve_tag: Ollama's bare-name -> ":latest" rule ----------------------
-
-def test_resolve_tag_exact_match_wins():
-    known = {"qwen3:32b": 19265, "llama3.2:latest": 1900}
-    assert oc.resolve_tag("qwen3:32b", known) == "qwen3:32b"
-
-
-def test_resolve_tag_bare_name_resolves_to_latest():
-    # Ollama itself resolves a bare name to its ":latest" tag, so a caller
-    # asking for "llama3.2" gets a real multi-GB model — its size must be
-    # findable, or the admission check silently degrades to "size unknown".
-    known = {"llama3.2:latest": 1900}
-    assert oc.resolve_tag("llama3.2", known) == "llama3.2:latest"
-
-
-def test_resolve_tag_unknown_name_is_none():
-    known = {"llama3.2:latest": 1900}
-    assert oc.resolve_tag("nope", known) is None
-    assert oc.resolve_tag("nope:7b", known) is None
-    assert oc.resolve_tag("", known) is None
-    assert oc.resolve_tag(None, known) is None
-
-
-def test_resolve_tag_tagged_name_never_falls_back_to_latest():
-    # "qwen3:32b" must NOT be answered with "qwen3:latest" — a different model
-    # of a different size; a wrong size is worse than an unknown one.
-    known = {"qwen3:latest": 5000}
-    assert oc.resolve_tag("qwen3:32b", known) is None
-
-
-def test_resolve_tag_registry_host_with_a_port_is_not_a_tag():
-    # A colon in the REGISTRY HOST is not a tag: only the part after the last
-    # "/" can carry one (same rule _tag_name_from_manifest_parts builds names
-    # by). Reading "localhost:5000/library/foo" as already-tagged skipped the
-    # :latest fallback and reported the model's size as unknown.
-    known = {"localhost:5000/library/foo:latest": 4096}
-    assert oc.resolve_tag("localhost:5000/library/foo",
-                          known) == "localhost:5000/library/foo:latest"
-
-
-def test_resolve_tag_non_official_registry_name_resolves_to_latest():
-    known = {"hf.co/NousResearch/Hermes-4.3-36B-GGUF:latest": 21000}
-    assert oc.resolve_tag(
-        "hf.co/NousResearch/Hermes-4.3-36B-GGUF",
-        known) == "hf.co/NousResearch/Hermes-4.3-36B-GGUF:latest"
-
-
-def test_resolve_tag_tagged_name_under_a_ported_host_stays_tagged():
-    known = {"localhost:5000/library/foo:latest": 4096}
-    assert oc.resolve_tag("localhost:5000/library/foo:q4", known) is None
