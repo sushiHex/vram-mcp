@@ -13,22 +13,11 @@ from vram_mcp import audit, core, server
 from vram_mcp.observations import Observation
 from vram_mcp.ollama import OllamaClient
 
+from _fakes import FakeResponse
+
 _REAL_LOG_ACTION = audit.log_action   # captured before any fixture patches it
 _MIB = 1024 * 1024
 _T0 = datetime(2026, 7, 16, 18, 0, 0, tzinfo=timezone.utc)
-
-
-class _Response:
-    def __init__(self, status_code=200, json_data=None):
-        self.status_code = status_code
-        self._json = json_data if json_data is not None else {}
-
-    def raise_for_status(self):
-        if not 200 <= self.status_code < 300:
-            raise requests.HTTPError(f"status {self.status_code}")
-
-    def json(self):
-        return self._json
 
 
 class _Session:
@@ -51,14 +40,14 @@ class _Session:
         reading = self.ps_readings.pop(0) if len(self.ps_readings) > 1 else self.ps_readings[0]
         if reading is None:
             raise requests.ConnectionError("refused")
-        return _Response(200, {"models": reading})
+        return FakeResponse(200, {"models": reading})
 
     def post(self, url, json=None, timeout=None):
         self.post_calls.append({"url": url, "json": json, "timeout": timeout})
         self.now += self.post_takes
         if self.post_error is not None:
             raise self.post_error
-        return _Response(200, {"done": True})
+        return FakeResponse(200, {"done": True})
 
 
 def _row(size, size_vram, name="llama3:latest", **extra):
@@ -78,7 +67,7 @@ def _warm(session, **kwargs):
 
 # ---- change_residency: timing (astra review) --------------------------------
 
-class _SlowJson(_Response):
+class _SlowJson(FakeResponse):
     def __init__(self, session, takes):
         super().__init__(200, {"done": True})
         self._session, self._takes = session, takes
@@ -97,7 +86,7 @@ def test_elapsed_s_excludes_parsing_the_response():
 
 def test_a_rejected_request_keeps_its_timing():
     session = _Session([[]], post_takes=1.5)
-    session.post = lambda *a, **k: (setattr(session, "now", session.now + 1.5), _Response(404))[1]
+    session.post = lambda *a, **k: (setattr(session, "now", session.now + 1.5), FakeResponse(404))[1]
     result = _warm(session, wall=lambda: _T0)
     assert result["outcome"] == "failed"
     assert result["elapsed_s"] == 1.5 and result["exception"] is None

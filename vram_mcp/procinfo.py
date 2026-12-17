@@ -14,7 +14,7 @@ import sys
 from typing import Optional
 
 from ._util import run_capture
-from .observations import Observation
+from .observations import Observation, gpu_scope
 from . import nvml as _nvml
 from . import winproc
 
@@ -121,7 +121,7 @@ def observe_processes(
                        else posix_name_reader)
     nvml_observation = nvml_observer(index, nvml=nvml)
     source = "nvml+windows-process-identity" if platform == "win32" else "nvml+ps"
-    scope = f"gpu:index={index}"
+    scope = gpu_scope(index)
     device = nvml_observation.device
     coverage = {**(nvml_observation.coverage or {}), "non_local_memory": False}
     if not nvml_observation.known:

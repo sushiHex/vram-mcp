@@ -9,6 +9,12 @@ from typing import Generic, TypeVar
 T = TypeVar("T")
 
 
+def gpu_scope(index: int) -> str:
+    """The scope every reading of GPU ``index`` carries. Scopes are compared for
+    equality across sources, so they are built in this one place."""
+    return f"gpu:index={index}"
+
+
 @dataclass(frozen=True)
 class Observation(Generic[T]):
     data: T | None

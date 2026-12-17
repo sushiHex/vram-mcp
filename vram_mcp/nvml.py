@@ -14,7 +14,7 @@ import time
 from typing import Optional
 
 from ._util import bytes_to_mb
-from .observations import Observation
+from .observations import Observation, gpu_scope
 
 
 def _default_nvml():
@@ -86,7 +86,7 @@ def observe_processes(
     independent; either supported query is enough for a known observation.
     """
     source = "nvml"
-    scope = f"gpu:index={index}"
+    scope = gpu_scope(index)
     no_coverage = {"compute_processes": False, "graphics_processes": False}
     if nvml is None:
         try:

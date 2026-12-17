@@ -43,7 +43,7 @@ from typing import Callable, Optional
 
 from . import nvml as _nvml
 from ._util import bytes_to_mb
-from .observations import Observation
+from .observations import Observation, gpu_scope
 
 Address = tuple[int, int, int]   # PCI bus, device, function
 Sample = tuple[str, int, int]    # PDH instance name, counter status, value
@@ -255,7 +255,7 @@ class PagingMonitor:
 
     def observe(self) -> Observation[Paging]:
         """The recent window. A sampler just started is waited for, briefly."""
-        scope = f"gpu:index={self.index}"
+        scope = gpu_scope(self.index)
         deadline = time.monotonic() + PAGING_SECONDS + 3 * self._interval
         with self._changed:
             while (self._thread is not None and self._error is None
@@ -308,7 +308,7 @@ class NonLocalMemory:
     def observe(self, bus_id: Optional[str]) -> Observation[NonLocal]:
         """Read the adapter at ``bus_id``: NVML's PCI address for the GPU, from
         the same reading as its processes, so both describe one device."""
-        scope = f"gpu:index={self.index}"
+        scope = gpu_scope(self.index)
         try:
             if bus_id is None:
                 raise LookupError("NVML did not report the GPU's PCI address")

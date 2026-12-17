@@ -17,6 +17,7 @@ import threading
 from pathlib import Path
 
 from . import claims, core
+from .observations import gpu_scope
 
 # Reviewed Hermes worker: parent HANDLE watchdog starts before any CUDA import.
 # Source authority: sushiHex/hermes-realtime, worker at a65f654db0770289e44332d7e399f388aa1b8340.
@@ -191,7 +192,7 @@ class KokoroLoader:
                 except (ValueError, OSError):
                     raise Refusal('admission_unavailable') from None
                 operation = self._ledger('begin_operation', 'vram-mcp/kokoro', 'warm',
-                                         scope=f"gpu:index={p['gpu_index']}")
+                                         scope=gpu_scope(p['gpu_index']))
                 require(operation.get('ok') is True, 'admission_pending')
                 reading = self.gpu_reading()
                 require(reading.known and type(reading.data) is list and len(reading.data) == 1,

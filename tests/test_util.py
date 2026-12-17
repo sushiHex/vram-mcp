@@ -80,7 +80,8 @@ def test_save_json_retries_replace_on_permission_error(tmp_path, monkeypatch):
 
 
 def _holder_script(path, mode):
-    body = "    os._exit(0)" if mode == "crash" else "    import time; time.sleep(2)"
+    # A holder keeps the lock until the test closes its stdin.
+    body = "    os._exit(0)" if mode == "crash" else "    sys.stdin.read()"
     return (
         "import os, sys\nfrom pathlib import Path\nfrom vram_mcp._util import locked\n"
         "p = Path(sys.argv[1])\nwith locked(p):\n"
@@ -92,13 +93,14 @@ def _holder_script(path, mode):
 def test_locked_live_aged_holder_remains_exclusive(tmp_path):
     p = tmp_path / "d.json"
     proc = subprocess.Popen([sys.executable, "-c", _holder_script(p, "hold"), str(p)],
-                            stdout=subprocess.PIPE, text=True)
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert proc.stdout.readline().strip() == "locked"
         with pytest.raises(TimeoutError):
             with _util.locked(p, timeout=0.1, poll=0.01):
                 pass
     finally:
+        proc.stdin.close()
         proc.wait(timeout=5)
     assert p.with_suffix(p.suffix + ".lock").exists()
 

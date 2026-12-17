@@ -22,6 +22,7 @@ from ._util import (
     save_json_atomic, utc_now as _default_now, _try_lock, _unlock,
 )
 from .models import canonical_model
+from .observations import gpu_scope
 from .validation import nonblank_text, positive_gb, positive_ttl_seconds
 
 _DEFAULT_PATH = STATE_DIR / "claims.json"
@@ -35,7 +36,7 @@ _OPERATION_LEASE_SECONDS = 120
 # safety bound: the count is informational, and a later attempt starts afresh.
 _RETRY_MEMORY_SECONDS = 24 * 60 * 60
 _EVICTION_KINDS = {"unload", "ensure_free"}
-_DEFAULT_SCOPE = "gpu:index=0"
+_DEFAULT_SCOPE = gpu_scope(0)
 _OPERATION_LOCKS: dict[str, int] = {}
 
 

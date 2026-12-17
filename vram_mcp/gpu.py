@@ -20,7 +20,7 @@ import time
 from typing import Callable, Optional
 
 from ._util import BYTES_PER_MB, bytes_to_mb
-from .observations import Observation
+from .observations import Observation, gpu_scope
 
 NVML_TIMEOUT_SECONDS = 5.0
 
@@ -81,7 +81,7 @@ def _collect(index: int, nvml, deadline: float) -> Observation[list[dict]]:
     index or a driver timeout, which ``nvidia-smi`` would only repeat, and
     only within what remains of the reading's ``deadline``.
     """
-    scope = f"gpu:index={index}"
+    scope = gpu_scope(index)
     try:
         row = _nvml_row(index, nvml)
     except _MissingIndex:
@@ -225,13 +225,13 @@ def observe_gpu(
     if runner is not None:
         return _observe_smi(index, runner)
     return _bounded((index, id(nvml)), lambda deadline: _collect(index, nvml, deadline), timeout,
-                    f"gpu:index={index}")
+                    gpu_scope(index))
 
 
 def _observe_smi(index: int, run: Callable[..., str]) -> Observation[list[dict]]:
     """The selected GPU's row from ``nvidia-smi``."""
     source = "nvidia-smi"
-    scope = f"gpu:index={index}"
+    scope = gpu_scope(index)
     try:
         out = run(_NVIDIA_SMI_CMD)
     except FileNotFoundError:

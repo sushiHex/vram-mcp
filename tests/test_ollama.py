@@ -5,6 +5,8 @@ import pytest
 
 from vram_mcp.ollama import OllamaClient
 
+from _fakes import FakeResponse
+
 
 @pytest.mark.parametrize("payload", [{}, {"models": None}, {"models": [None]}, {"models": [{"name": " "}]}])
 def test_invalid_observation_is_unknown_not_empty(payload):
@@ -146,19 +148,6 @@ def test_invalid_acknowledgement_cannot_verify_keep_alive():
         post_response=FakeResponse(200, {"error": "bad request"}))
     result = OllamaClient(session=session).change_residency("llama3", "5m", resident=True, sleep=lambda _: None)
     assert result["outcome"] == "unknown"
-
-
-class FakeResponse:
-    def __init__(self, status_code=200, json_data=None):
-        self.status_code = status_code
-        self._json = json_data if json_data is not None else {}
-
-    def raise_for_status(self):
-        if not (200 <= self.status_code < 300):
-            raise requests.HTTPError(f"status {self.status_code}")
-
-    def json(self):
-        return self._json
 
 
 class FakeSession:

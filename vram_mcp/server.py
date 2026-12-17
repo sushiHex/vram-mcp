@@ -35,7 +35,7 @@ from . import nvml as _nvml
 from ._util import iso, utc_now
 from .gpu import observe_gpu
 from .models import canonical_model
-from .observations import Observation
+from .observations import Observation, gpu_scope
 from .validation import nonblank_text
 from .ollama import OllamaClient
 from .ollama_correlate import runner_pid_map
@@ -104,6 +104,8 @@ def _fit_margin_setting():
 
 _LOAD_TIMEOUT = _load_timeout_setting()
 _FIT_MARGIN_MB = _fit_margin_setting()
+# How long ensure_free lets the driver release an evicted model before rereading.
+_EVICTION_SETTLE_SECONDS = 0.5
 _ollama = OllamaClient(base_url=_OLLAMA_BASE_URL, residency_timeout=_LOAD_TIMEOUT)
 _kokoro_loader = None
 _kokoro_lock = threading.Lock()
@@ -210,7 +212,7 @@ def _run_detection(status: dict) -> None:
         pressure = status.get("pressure") or {}
         gpu = gpus[0]
         _audit.maybe_log_sample({
-            "scope": status.get("scope", f"gpu:index={_GPU_INDEX}"),
+            "scope": status.get("scope", gpu_scope(_GPU_INDEX)),
             "device_uuid": gpu.get("uuid"),
             "observed_at": readings.get("gpu", {}).get("observed_at"),
             "free_mb": pressure.get("free_mb"), "used_mb": gpu.get("used_mb"),
@@ -431,7 +433,7 @@ async def vram_status(
 
 def _list_loaded_impl() -> dict:
     status = core.combined_status(
-        lambda: Observation(None, "gpu", error="Not collected", scope=f"gpu:index={_GPU_INDEX}"),
+        lambda: Observation(None, "gpu", error="Not collected", scope=gpu_scope(_GPU_INDEX)),
         _ollama, snapshot_fn=_snapshot,
     )
     _run_detection(status)
@@ -502,7 +504,7 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
         model = canonical_model(model)
         by = nonblank_text(by, "by")
         slot = _claims.begin_operation(
-            model, kind, force, scope=f"gpu:index={_GPU_INDEX}",
+            model, kind, force, scope=gpu_scope(_GPU_INDEX),
             lease_seconds=_lease_for(_LOAD_TIMEOUT if timeout is None else timeout))
         if not slot["ok"]:
             # Lift the blocking lease's boundary to the top level; the caller
@@ -574,7 +576,7 @@ def _ensure_free_impl(gb: float, force: bool, by: str) -> dict:
     try:
         nonblank_text(by, "by")
         result = core.ensure_free(
-            gb, _gpu_reading, _ollama, settle=0.5,
+            gb, _gpu_reading, _ollama, settle=_EVICTION_SETTLE_SECONDS,
             evict_fn=lambda name: _unload_impl(name, force, by, action="ensure_free"),
         )
     except (ValueError, OSError, TimeoutError) as exc:
@@ -706,6 +708,10 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
             "is unknown", model)
     timeout = _LOAD_TIMEOUT if timeout_seconds is None else timeout_seconds
     margin = _FIT_MARGIN_MB
+    # Reported on refusal and on success alike, so the two cannot drift.
+    fit_inputs = {"num_ctx": num_ctx,
+                  "num_parallel": num_parallel if num_ctx is not None else None,
+                  "strict_fit": strict_fit, "fit_margin_mb": margin if strict_fit else None}
 
     def perform(name):
         admission = None
@@ -749,20 +755,13 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
             )
             if not allowed:
                 return {"ok": False, "outcome": "refused", "refused": True, **admission,
-                        "observations": observations, "num_ctx": num_ctx, "kv_cache_mb": kv_mb,
-                        "num_parallel": num_parallel if num_ctx is not None else None,
-                        "strict_fit": strict_fit, "fit_margin_mb": margin if strict_fit else None,
+                        "observations": observations, **fit_inputs, "kv_cache_mb": kv_mb,
                         "reservations": [r for r in active if r.get("kind") == "reservation"],
                         "detail": _admission_refusal_detail(admission, observations, size_gap,
                                                             strict_fit)}
         result = _ollama.change_residency(name, keep_alive, resident=True,
                                           num_ctx=num_ctx, timeout=timeout)
-        result["keep_alive"] = keep_alive
-        result["num_ctx"] = num_ctx
-        result["num_parallel"] = num_parallel if num_ctx is not None else None
-        result["kv_cache_mb"] = kv_mb
-        result["strict_fit"] = strict_fit
-        result["fit_margin_mb"] = margin if strict_fit else None
+        result.update(fit_inputs, keep_alive=keep_alive, kv_cache_mb=kv_mb)
         result["observations"] = {**observations, **result.get("observations", {})}
         if admission is not None:
             # The transport's reason (load_timeout, ...) describes the outcome;
@@ -1017,7 +1016,7 @@ def _trend_impl(hours: float) -> dict:
     if not isinstance(hours, (int, float)) or not math.isfinite(hours) or not 0 < hours <= 876000:
         return {"ok": False, "outcome": "refused", "summary": "hours must be positive, finite, and at most 876000"}
     since = iso(utc_now() - timedelta(hours=hours))
-    rows = _audit.read_events(type="sample", limit=10_000, since=since, scope=f"gpu:index={_GPU_INDEX}")
+    rows = _audit.read_events(type="sample", limit=10_000, since=since, scope=gpu_scope(_GPU_INDEX))
     rows.reverse()  # read_events is newest-first; the summarizer needs oldest-first
     summary = _audit.summarize_samples(rows)
     if summary["count"] == 0:

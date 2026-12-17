@@ -24,7 +24,6 @@ import math
 import os
 import platform
 import statistics
-import subprocess
 import sys
 import tempfile
 import time
@@ -40,13 +39,16 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from vram_mcp import __version__, claims, wddm
+from vram_mcp._util import bytes_to_mb, run_capture
 from vram_mcp.models import canonical_model
+from vram_mcp.observations import gpu_scope
 
 KEEP_ALIVE = "2m"       # an interrupted run's model still leaves VRAM on its own
 CLAIM_TTL_SECONDS = 5
 MIN_MODEL_MB = 64       # reservation rounding must never leave room for the model
-EXPECTED_TOOLS = {"advise", "claim", "ensure_free", "history", "list_claims", "list_loaded",
-                  "release", "renew", "reserve", "trend", "unload", "vram_status", "warm"}
+EXPECTED_TOOLS = {"advise", "claim", "ensure_free", "history", "kokoro_status", "list_claims",
+                  "list_loaded", "load_kokoro", "release", "renew", "reserve", "stop_kokoro",
+                  "trend", "unload", "vram_status", "warm"}
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -137,7 +139,7 @@ async def read_only(run: Run, tools: Tools, gpu: int) -> dict:
     obs = status["observations"]
     gpu_obs = obs["gpu"]
     run.check("The selected GPU is identified with provenance",
-              gpu_obs["status"] == "available" and gpu_obs["scope"] == f"gpu:index={gpu}"
+              gpu_obs["status"] == "available" and gpu_obs["scope"] == gpu_scope(gpu)
               and bool(status["gpus"]) and status["free_mb"] is not None,
               f"{gpu_obs['source']} at {gpu_obs['observed_at']}, scope {gpu_obs['scope']}, "
               f"free {status['free_mb']} MB")
@@ -365,7 +367,7 @@ FULL_HEADROOM_MB = 256    # the first holder fills VRAM but fits: full, not pagi
 OVERCOMMIT_MB = 6144      # past free VRAM, by more than idle desktop memory WDDM can evict
 HOLD_SECONDS = 30
 PAGING_RATIO = 0.1        # a pass at a tenth of solo bandwidth went over PCIe
-PAGING_WINDOW_SECONDS = 10    # the server's paging window
+PAGING_WINDOW_SECONDS = wddm.PAGING_WINDOW_SECONDS
 
 
 def refuse_to_overcommit(status: dict) -> str | None:
@@ -496,17 +498,13 @@ def live_coordination() -> tuple[list, list]:
 def installed_size_mb(ollama: str, model: str) -> int | None:
     for row in requests.get(f"{ollama}/api/tags", timeout=10).json()["models"]:
         if canonical_model(row["name"]) == canonical_model(model):
-            return int(row["size"]) // 2**20
+            return bytes_to_mb(row["size"])
     return None
 
 
 def environment(ollama: str, gpu: int, status: dict) -> dict:
     def run_quietly(*cmd: str) -> str:
-        try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=15,
-                                  check=True).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            return "unavailable"
+        return (run_capture(list(cmd), 15) or "unavailable").strip()
 
     try:
         ollama_version = requests.get(f"{ollama}/api/version", timeout=10).json()["version"]

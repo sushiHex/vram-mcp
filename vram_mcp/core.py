@@ -476,22 +476,15 @@ def can_warm(model: str, *, free_mb, reserved_mb: int, model_size_mb,
     if free_mb is None:
         return False, {**base, "headroom_mb": None, "reason": "free_unknown"}
 
-    headroom = free_mb - reserved_mb
-    if strict:
-        headroom -= margin_mb
-        detail = {**base, "headroom_mb": headroom}
-        if model_size_mb is None:
-            return False, {**detail, "reason": "size_unknown"}
-        if model_size_mb > headroom:
-            return False, {**detail, "reason": "insufficient_headroom"}
-        return True, {**detail, "reason": "fits"}
+    headroom = free_mb - reserved_mb - (margin_mb if strict else 0)
     detail = {**base, "headroom_mb": headroom}
-    # Nothing reserved -> nobody to protect, so this predicate stays out of the
-    # way even when VRAM looks tight; making room is ensure_free's job.
-    if reserved_mb <= 0:
-        return True, {**detail, "reason": "no_reservations"}
-    if headroom <= 0:
-        return False, {**detail, "reason": "no_headroom"}
+    if not strict:
+        # Nothing reserved -> nobody to protect, so this predicate stays out of
+        # the way even when VRAM looks tight; making room is ensure_free's job.
+        if reserved_mb <= 0:
+            return True, {**detail, "reason": "no_reservations"}
+        if headroom <= 0:
+            return False, {**detail, "reason": "no_headroom"}
     if model_size_mb is None:
         return False, {**detail, "reason": "size_unknown"}
     if model_size_mb > headroom:
