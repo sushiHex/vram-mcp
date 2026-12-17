@@ -6,6 +6,11 @@ import math
 import sys
 
 
+def is_count(value) -> bool:
+    """A whole number >= 0. ``bool`` is excluded: ``isinstance(True, int)``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def nonblank_text(value, name: str) -> str:
     if not isinstance(value, str) or not (text := value.strip()):
         raise ValueError(f"{name} must be a non-blank string")

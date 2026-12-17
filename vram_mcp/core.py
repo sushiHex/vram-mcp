@@ -15,6 +15,7 @@ from ._util import BYTES_PER_MB, bytes_to_mb
 from .claims import LEDGER_ERRORS
 from .models import canonical_model
 from .observations import Observation
+from .validation import is_count
 
 _MB_PER_GB = 1024
 
@@ -533,8 +534,7 @@ def kv_cache_mb(model_info, num_ctx: int,
     heads_kv = field("attention.head_count_kv")
     if isinstance(heads_kv, list):
         # One count per layer, or the uncovered layers would go uncounted.
-        if len(heads_kv) != blocks or not all(
-                isinstance(h, int) and not isinstance(h, bool) and h >= 0 for h in heads_kv):
+        if len(heads_kv) != blocks or not all(map(is_count, heads_kv)):
             return None, (f"{arch}.attention.head_count_kv is not one count per layer "
                           f"({blocks} layers)")
         layer_heads = sum(heads_kv)
@@ -652,9 +652,7 @@ def _expires_is_forever(expires_at) -> bool:
     if text.startswith("0001-01-01"):
         return True
     year = text[:4]
-    if year.isdigit() and int(year) >= 9999:
-        return True
-    return False
+    return year.isdigit() and int(year) >= 9999
 
 
 def advise(gpu_status_fn: Callable[[], list[dict]], ollama) -> dict:

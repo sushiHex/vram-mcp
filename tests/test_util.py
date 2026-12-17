@@ -251,6 +251,17 @@ def test_append_jsonl_capped_prunes_to_last_n(tmp_path):
     assert [r["i"] for r in _util.read_jsonl(p)] == [5, 6, 7, 8, 9]
 
 
+def test_append_jsonl_capped_prunes_a_tenth_below_the_cap(tmp_path):
+    # Held at exactly the cap, every append would rewrite the whole log.
+    p = tmp_path / "e.jsonl"
+    for i in range(21):
+        _util.append_jsonl_capped(p, {"i": i}, cap=20)
+    assert [r["i"] for r in _util.read_jsonl(p)] == list(range(3, 21))
+    for i in range(21, 23):
+        _util.append_jsonl_capped(p, {"i": i}, cap=20)
+    assert len(_util.read_jsonl(p)) == 20
+
+
 def test_append_jsonl_capped_prune_drops_unparsable_lines(tmp_path):
     p = tmp_path / "e.jsonl"
     p.write_text('{"i":0}\nGARBAGE\n{"i":1}\n')

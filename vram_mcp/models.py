@@ -30,8 +30,6 @@ def canonical_model(model: str) -> str:
         parts.pop(0)
     if len(parts) == 2 and parts[0] == "library":
         parts.pop(0)
-    if not parts:
-        raise ValueError("model must name a repository")
     final = parts[-1]
     if ":" in final:
         name, tag = final.rsplit(":", 1)

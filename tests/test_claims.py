@@ -162,6 +162,7 @@ def test_save_gives_up_after_retries_and_cleans_tmp(tmp_path, monkeypatch):
         raise PermissionError(13, "The process cannot access the file")
 
     monkeypatch.setattr(_util.os, "replace", always_fails)
+    monkeypatch.setattr(_util, "_REPLACE_RETRY_SLEEP", 0)
     now_fn = _clock(_T0)
     with pytest.raises(PermissionError):
         claims.claim("llama3.2", "a", "x", path=path, now_fn=now_fn)

@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from ._util import bytes_to_mb
+from ._util import bytes_to_mb, nvml_text
 from .observations import Observation, gpu_scope
 
 
@@ -52,8 +52,7 @@ def _with_device(nvml, device_index, fn, default):
 def _pci_bus_id(nvml, handle) -> Optional[str]:
     """The device's PCI bus ID, such as ``"00000000:2D:00.0"``; ``None`` if unknown."""
     try:
-        bus_id = nvml.nvmlDeviceGetPciInfo(handle).busId
-        return bus_id.decode() if isinstance(bus_id, bytes) else bus_id
+        return nvml_text(nvml.nvmlDeviceGetPciInfo(handle).busId)
     except Exception:
         return None
 
@@ -86,7 +85,7 @@ def observe_processes(
     independent; either supported query is enough for a known observation.
     """
     def unavailable(error: str) -> Observation:
-        return Observation(None, "nvml", error=error, scope=gpu_scope(index), coverage={
+        return Observation.unavailable("nvml", error, scope=gpu_scope(index), coverage={
             "compute_processes": False, "graphics_processes": False})
 
     if nvml is None:

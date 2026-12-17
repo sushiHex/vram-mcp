@@ -48,7 +48,7 @@ clients sharing one GPU and ledger.
 | `VRAM_MCP_STATE_DIR` | `~/.cache/vram-mcp` | Directory holding the claims ledger and audit state. Clients coordinate only with clients that use the same directory; a different one is a separate coordination domain. Use an absolute path: a relative one resolves against each server's working directory at startup. |
 | `VRAM_MCP_AUDIT` | `1` | Enable passive appearance/disappearance detection and trend sampling. Set exactly `0` to disable. |
 | `VRAM_MCP_MEANINGFUL_MB` | `512` | Minimum dedicated VRAM in MB for tracking a non-Ollama process in appearance/disappearance events. |
-| `VRAM_MCP_EVENT_CAP` | `5000` | Maximum retained events, including samples; oldest entries are pruned. |
+| `VRAM_MCP_EVENT_CAP` | `5000` | Maximum retained events, including samples. Past it, the oldest tenth is pruned at once. |
 | `VRAM_MCP_SAMPLE_SECONDS` | `60` | Minimum interval between trend samples, shared across sessions. |
 | `VRAM_MCP_FIT_MARGIN_MB` | `1024` | VRAM a `warm(strict_fit=True)` load must leave free. The default is the `tight` pressure threshold, so a strict load never itself makes pressure read `tight`. `0` disables the margin. |
 | `VRAM_MCP_KOKORO_PROFILE` | unset | Private JSON profile that enables the optional Windows Kokoro worker tools; see [Owned Kokoro worker](kokoro-loader.md). Unset, `load_kokoro` refuses with `not_configured`. |

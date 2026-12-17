@@ -23,7 +23,7 @@ from ._util import (
 )
 from .models import canonical_model
 from .observations import gpu_scope
-from .validation import nonblank_text, positive_gb, positive_ttl_seconds
+from .validation import is_count, nonblank_text, positive_gb, positive_ttl_seconds
 
 _DEFAULT_PATH = STATE_DIR / "claims.json"
 # Bumped only by a change older clients could not honour safely; they then
@@ -93,12 +93,8 @@ def _identifiable_operation(record: object) -> bool:
     return True
 
 
-def _is_count(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
 def _count(value: object) -> int:
-    return value if _is_count(value) else 0
+    return value if is_count(value) else 0
 
 
 def _interpretable_operation(record: dict) -> bool:
@@ -113,7 +109,7 @@ def _interpretable_operation(record: dict) -> bool:
         return False
     if record.get("outcome") not in (None, *_OUTCOMES):
         return False
-    if not _is_count(record.get("retry_count", 0)):
+    if not is_count(record.get("retry_count", 0)):
         return False
     return all(isinstance(record.get(key), (str, type(None)))
                for key in ("pending_until", "reason", "retry_after"))
@@ -262,9 +258,9 @@ def _retry_memory(raw: object, now: datetime) -> dict:
         return {}
     memory = {}
     for model, entry in raw.items():
-        if _is_count(entry):
+        if is_count(entry):
             entry = {"count": entry, "expires_at": _iso(_retry_expiry(now))}
-        if isinstance(entry, dict) and _is_count(entry.get("count")) and _is_active(entry, now):
+        if isinstance(entry, dict) and is_count(entry.get("count")) and _is_active(entry, now):
             memory[model] = entry
     return memory
 
@@ -404,6 +400,21 @@ def _has_pending_warm(data: dict) -> bool:
     return any(record.get("kind") == "warm" for record in data["operations"])
 
 
+def _new_record(kind: str, owner, purpose, ttl_seconds, now_fn, **fields) -> tuple[dict, datetime]:
+    """Validate the fields every ledger entry shares and build one entry,
+    with its creation time."""
+    owner = nonblank_text(owner, "owner")
+    purpose = nonblank_text(purpose, "purpose")
+    ttl_seconds = positive_ttl_seconds(ttl_seconds)
+    now = now_fn()
+    return {
+        "claim_id": uuid.uuid4().hex, "kind": kind, **fields,
+        "owner": owner, "purpose": purpose, "claimed_at": _iso(now),
+        "renewed_at": _iso(now), "ttl_seconds": ttl_seconds,
+        "expires_at": _iso(_expires_at(now, ttl_seconds)),
+    }, now
+
+
 def claim(
     model: str, owner: str, purpose: str, ttl_seconds: int = 3600, *,
     path: Optional[Path] = None, now_fn: Callable[[], datetime] = _default_now,
@@ -411,17 +422,7 @@ def claim(
     """Register a model claim unless an operation has already begun on it."""
     path = path or _DEFAULT_PATH
     model = canonical_model(model)
-    owner = nonblank_text(owner, "owner")
-    purpose = nonblank_text(purpose, "purpose")
-    ttl_seconds = positive_ttl_seconds(ttl_seconds)
-    now = now_fn()
-    expires_at = _expires_at(now, ttl_seconds)
-    record = {
-        "claim_id": uuid.uuid4().hex, "kind": "model", "model": model,
-        "owner": owner, "purpose": purpose, "claimed_at": _iso(now),
-        "renewed_at": _iso(now), "ttl_seconds": ttl_seconds,
-        "expires_at": _iso(expires_at),
-    }
+    record, now = _new_record("model", owner, purpose, ttl_seconds, now_fn, model=model)
     with _locked(path):
         data = _load_pruned(path, now)
         refused = bool(_pending_for(data, model))
@@ -444,17 +445,8 @@ def reserve(
     """Reserve finite positive VRAM capacity for a finite positive TTL."""
     path = path or _DEFAULT_PATH
     gb = positive_gb(gb)
-    owner = nonblank_text(owner, "owner")
-    purpose = nonblank_text(purpose, "purpose")
-    ttl_seconds = positive_ttl_seconds(ttl_seconds)
-    now = now_fn()
-    expires_at = _expires_at(now, ttl_seconds)
-    record = {
-        "claim_id": uuid.uuid4().hex, "kind": "reservation", "model": None,
-        "gb": gb, "pid": pid, "owner": owner, "purpose": purpose,
-        "claimed_at": _iso(now), "renewed_at": _iso(now),
-        "ttl_seconds": ttl_seconds, "expires_at": _iso(expires_at),
-    }
+    record, now = _new_record("reservation", owner, purpose, ttl_seconds, now_fn,
+                              model=None, gb=gb, pid=pid)
     with _locked(path):
         data = _load_pruned(path, now)
         refused = _has_pending_warm(data)

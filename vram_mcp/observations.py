@@ -31,6 +31,11 @@ class Observation(Generic[T]):
     # Device-wide measurements that rows only attribute, such as non_local_mb.
     totals: dict[str, int] | None = None
 
+    @classmethod
+    def unavailable(cls, source: str, error: str, **fields) -> "Observation":
+        """A failed reading: no data, and why."""
+        return cls(None, source, error=error, **fields)
+
     @property
     def known(self) -> bool:
         return self.data is not None and self.error is None

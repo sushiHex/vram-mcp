@@ -31,6 +31,11 @@ def resolve_state_dir(environ) -> Path:
 STATE_DIR = resolve_state_dir(os.environ)
 
 
+def nvml_text(value):
+    """An NVML string field; older bindings return ``bytes``."""
+    return value.decode() if isinstance(value, bytes) else value
+
+
 def bytes_to_mb(value) -> Optional[int]:
     """Best-effort bytes → whole MB; ``None`` on missing/garbage input, which
     callers report as "unreported" rather than as zero."""
@@ -272,7 +277,10 @@ def read_jsonl(path: Path) -> list:
 
 def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
     """Append one JSON line; if the file then exceeds ``cap`` lines, rewrite it
-    to the last ``cap``. Bounded growth, no daemon."""
+    to the newest ``cap - cap // 10``. Bounded growth, no daemon.
+
+    Pruning below the cap leaves room for the next appends: a log held at
+    exactly ``cap`` would be parsed and rewritten whole on every append."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
@@ -284,7 +292,7 @@ def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
     # only a prune, which drops unparsable lines as it goes, parses it.
     if data.count(b"\n") <= cap:
         return
-    kept = _parse_jsonl(data.decode("utf-8", errors="replace"))[-cap:]
+    kept = _parse_jsonl(data.decode("utf-8", errors="replace"))[-(cap - cap // 10):]
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
     try:

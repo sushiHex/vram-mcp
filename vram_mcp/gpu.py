@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from ._util import BYTES_PER_MB, bytes_to_mb
+from ._util import BYTES_PER_MB, bytes_to_mb, nvml_text
 from .observations import Observation, gpu_scope
 
 NVML_TIMEOUT_SECONDS = 5.0
@@ -44,12 +44,10 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
             raise _MissingIndex(index)
         handle = nvml.nvmlDeviceGetHandleByIndex(index)
         mem = nvml.nvmlDeviceGetMemoryInfo(handle, nvml.nvmlMemory_v2)
-        name = nvml.nvmlDeviceGetName(handle)
-        uuid = nvml.nvmlDeviceGetUUID(handle)
         return {
             "index": index,
-            "uuid": uuid.decode() if isinstance(uuid, bytes) else uuid,
-            "name": name.decode() if isinstance(name, bytes) else name,
+            "uuid": nvml_text(nvml.nvmlDeviceGetUUID(handle)),
+            "name": nvml_text(nvml.nvmlDeviceGetName(handle)),
             "total_mb": bytes_to_mb(mem.total),
             "used_mb": -(-mem.used // BYTES_PER_MB),
             "free_mb": bytes_to_mb(mem.free),
@@ -85,21 +83,21 @@ def _collect(index: int, nvml, deadline: float) -> Observation[list[dict]]:
     try:
         row = _nvml_row(index, nvml)
     except _MissingIndex:
-        return Observation(None, "nvml", error=f"GPU index {index} was not reported",
-                           scope=scope)
+        return Observation.unavailable("nvml", f"GPU index {index} was not reported",
+                                       scope=scope)
     except Exception as exc:
         if _error_text(exc) == "NVMLError_Timeout":
-            return Observation(None, "nvml", error="NVML reported a driver timeout",
-                               scope=scope)
+            return Observation.unavailable("nvml", "NVML reported a driver timeout",
+                                           scope=scope)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return Observation(None, "nvml", scope=scope,
-                               error=f"NVML: {_error_text(exc)}; no time left for nvidia-smi")
+            return Observation.unavailable(
+                "nvml", f"NVML: {_error_text(exc)}; no time left for nvidia-smi", scope=scope)
         fallback = _observe_smi(index, lambda cmd: _run(cmd, timeout=remaining))
         if fallback.known:
             return fallback
-        return Observation(None, "nvml+nvidia-smi", scope=scope,
-                           error=f"NVML: {_error_text(exc)}; {fallback.error}")
+        return Observation.unavailable(
+            "nvml+nvidia-smi", f"NVML: {_error_text(exc)}; {fallback.error}", scope=scope)
     return Observation([row] if row else [], "nvml", scope=scope)
 
 
@@ -124,8 +122,8 @@ class _Read:
         try:
             self.observation = collect(self.deadline)
         except Exception as exc:  # a defect in collection, not a reading
-            self.observation = Observation(None, "nvml", scope=self._scope,
-                                           error=f"GPU reading failed: {_error_text(exc)}")
+            self.observation = Observation.unavailable(
+                "nvml", f"GPU reading failed: {_error_text(exc)}", scope=self._scope)
         finally:
             self.done.set()
 
@@ -150,12 +148,12 @@ def _bounded(key, collect: Callable[[float], Observation], timeout: float,
         if job is None or job.done.is_set():
             job = _current = _Read(key, collect, timeout, scope)
         elif job.key != key or job.stalled or time.monotonic() >= job.deadline:
-            return Observation(None, "nvml", scope=scope,
-                               error="an earlier GPU reading has not returned")
+            return Observation.unavailable(
+                "nvml", "an earlier GPU reading has not returned", scope=scope)
     if not job.done.wait(max(0.0, job.deadline - time.monotonic())):
         job.stalled = True
-        return Observation(None, "nvml", scope=scope,
-                           error=f"GPU reading did not finish within {job.timeout:g} s")
+        return Observation.unavailable(
+            "nvml", f"GPU reading did not finish within {job.timeout:g} s", scope=scope)
     # Each caller gets its own rows: the observation is frozen, its rows are not.
     observation = job.observation
     if observation.data:
@@ -189,12 +187,9 @@ def _run(cmd: list[str], timeout: float = 5) -> str:
     return result.stdout
 
 
-def _parse_line(line: str) -> Optional[dict]:
-    """Parse one CSV row into a GPU dict, or ``None`` if it is malformed."""
-    parts = [p.strip() for p in line.split(",")]
-    if len(parts) != 6:
-        return None
-    index, uuid, name, total, used, free = parts
+def _parse_line(line: str) -> dict:
+    """Parse one CSV row into a GPU dict; ``ValueError`` if it is malformed."""
+    index, uuid, name, total, used, free = (p.strip() for p in line.split(","))
     return {
         "index": int(index),
         "uuid": uuid,
@@ -232,39 +227,26 @@ def _observe_smi(index: int, run: Callable[..., str]) -> Observation[list[dict]]
     """The selected GPU's row from ``nvidia-smi``."""
     source = "nvidia-smi"
     scope = gpu_scope(index)
+
+    def failed(error: str) -> Observation:
+        return Observation.unavailable(source, error, scope=scope)
+
     try:
         out = run(_NVIDIA_SMI_CMD)
     except FileNotFoundError:
-        return Observation(None, source, error="nvidia-smi not found", scope=scope)
+        return failed("nvidia-smi not found")
     except subprocess.TimeoutExpired:
-        return Observation(None, source, error="nvidia-smi timed out", scope=scope)
+        return failed("nvidia-smi timed out")
     except subprocess.CalledProcessError as exc:
-        return Observation(
-            None, source, error=f"nvidia-smi exited with status {exc.returncode}",
-            scope=scope,
-        )
+        return failed(f"nvidia-smi exited with status {exc.returncode}")
     except OSError as exc:
-        return Observation(None, source, error=f"nvidia-smi failed: {_error_text(exc)}",
-                           scope=scope)
+        return failed(f"nvidia-smi failed: {_error_text(exc)}")
 
-    gpus: list[dict] = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            parsed = _parse_line(line)
-        except (ValueError, TypeError):
-            parsed = None
-        if parsed is None:
-            return Observation(
-                None, source, error="invalid nvidia-smi output", scope=scope,
-            )
-        gpus.append(parsed)
-
+    try:
+        gpus = [_parse_line(line) for line in map(str.strip, out.splitlines()) if line]
+    except ValueError:
+        return failed("invalid nvidia-smi output")
     selected = [gpu for gpu in gpus if gpu["index"] == index]
     if gpus and not selected:
-        return Observation(
-            None, source, error=f"GPU index {index} was not reported", scope=scope,
-        )
+        return failed(f"GPU index {index} was not reported")
     return Observation(selected, source, scope=scope)

@@ -17,6 +17,7 @@ from ._util import run_capture
 from .observations import Observation, gpu_scope
 from . import nvml as _nvml
 from . import winproc
+from .validation import is_count
 
 
 def windows_name_reader(pids) -> dict:
@@ -24,11 +25,10 @@ def windows_name_reader(pids) -> dict:
 
     Only PIDs Windows lists get an entry; one it denies keeps its name with
     ``cmdline`` None. Non-integers are DROPPED, not coerced: this module never
-    raises, so a caller's junk gets identity-less rows. ``bool`` is excluded
-    because ``isinstance(True, int)`` is True. ``{}`` where the APIs fail.
+    raises, so a caller's junk gets identity-less rows. ``{}`` where the APIs
+    fail.
     """
-    wanted = {p for p in pids
-              if isinstance(p, int) and not isinstance(p, bool) and p >= 0}
+    wanted = set(filter(is_count, pids))
     if not wanted:
         return {}
     try:

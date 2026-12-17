@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -45,7 +46,7 @@ def test_observe_gpu_selects_requested_device_only():
 
 
 def test_device_one_free_memory_cannot_hide_device_zero_pressure():
-    observation = gpu.observe_gpu(0, runner=lambda cmd, timeout=5: FAKE_CSV)
+    observation = gpu.observe_gpu(0, runner=_smi(FAKE_CSV))
     assert observation.known is True
     assert observation.scope == "gpu:index=0"
     assert observation.data[0]["free_mb"] == 564
@@ -76,11 +77,8 @@ def test_observe_gpu_reports_an_unparsable_row_as_unknown(csv):
 
 
 def test_observe_gpu_distinguishes_failed_from_successful_empty():
-    def missing(cmd, timeout=5):
-        raise FileNotFoundError
-
-    failed = gpu.observe_gpu(runner=missing)
-    empty = gpu.observe_gpu(runner=lambda cmd, timeout=5: "")
+    failed = gpu.observe_gpu(runner=_raise(FileNotFoundError))
+    empty = gpu.observe_gpu(runner=_smi(""))
     assert failed.known is False
     assert failed.data is None
     assert failed.metadata()["status"] == "unavailable"
@@ -89,7 +87,7 @@ def test_observe_gpu_distinguishes_failed_from_successful_empty():
 
 
 def test_observe_gpu_reports_missing_selected_index():
-    result = gpu.observe_gpu(2, runner=lambda cmd, timeout=5: FAKE_CSV)
+    result = gpu.observe_gpu(2, runner=_smi(FAKE_CSV))
     assert result.known is False
     assert "index 2" in result.error
 
@@ -170,7 +168,7 @@ def test_observe_gpu_reads_no_gpus_as_a_known_empty_list():
 
 def test_observe_gpu_falls_back_to_nvidia_smi_without_nvml(monkeypatch):
     monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
-    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: FAKE_CSV)
+    monkeypatch.setattr(gpu, "_run", _smi(FAKE_CSV))
     observation = gpu.observe_gpu(0)
     assert observation.known and observation.source == "nvidia-smi"
     assert observation.data[0]["uuid"] == "GPU-4090"
@@ -183,17 +181,14 @@ def test_a_legacy_pynvml_without_v2_memory_falls_back_to_nvidia_smi(monkeypatch)
                 raise AttributeError(name)
             return super().__getattribute__(name)
 
-    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: FAKE_CSV)
+    monkeypatch.setattr(gpu, "_run", _smi(FAKE_CSV))
     observation = gpu.observe_gpu(0, nvml=Legacy())
     assert observation.known and observation.source == "nvidia-smi"
 
 
 def test_observe_gpu_names_both_failures_without_their_paths(monkeypatch):
-    def missing(cmd, timeout=5):
-        raise FileNotFoundError
-
     monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
-    monkeypatch.setattr(gpu, "_run", missing)
+    monkeypatch.setattr(gpu, "_run", _raise(FileNotFoundError))
     observation = gpu.observe_gpu(0)
     assert observation.data is None and observation.source == "nvml+nvidia-smi"
     assert observation.error == "NVML: OSError; nvidia-smi not found"
@@ -204,7 +199,7 @@ def test_a_dependency_lookup_error_is_named_not_quoted(monkeypatch):
         def nvmlInit(self):
             raise KeyError("C:/private/model")
 
-    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: "")
+    monkeypatch.setattr(gpu, "_run", _smi(""))
     observation = gpu.observe_gpu(0, nvml=Broken())
     assert observation.source == "nvidia-smi" and observation.data == []
     monkeypatch.setattr(gpu, "_run", _raise(FileNotFoundError))
@@ -234,11 +229,9 @@ def _stuck_reader(monkeypatch):
         release.wait(5)
         return {"index": index}
 
-    def smi(cmd, timeout=5):
-        raise AssertionError("a stalled driver must not be retried through nvidia-smi")
-
     monkeypatch.setattr(gpu, "_nvml_row", stuck)
-    monkeypatch.setattr(gpu, "_run", smi)
+    monkeypatch.setattr(gpu, "_run", _raise(
+        AssertionError("a stalled driver must not be retried through nvidia-smi")))
     return release, calls
 
 
@@ -272,7 +265,6 @@ def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
 
 
 def test_nvidia_smi_gets_only_what_remains_of_the_deadline(monkeypatch):
-    import time
 
     class Slow(_FakeNvml):
         def nvmlInit(self):
@@ -294,7 +286,6 @@ def test_callers_sharing_a_reading_get_their_own_rows():
 
 
 def test_a_joining_caller_waits_only_until_the_shared_deadline(monkeypatch):
-    import time
 
     release, _ = _stuck_reader(monkeypatch)
     first = threading.Thread(target=lambda: gpu.observe_gpu(0, timeout=0.3))

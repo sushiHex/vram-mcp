@@ -53,7 +53,8 @@ _ADAPTERS = r"\GPU Adapter Memory(*)\Shared Usage"
 # Cumulative, in 100 ns ticks. Only the System process's engines: a desktop
 # has ~1,200 instances against its ~46, and every server reads them once a
 # second. PDH re-expands a partial wildcard on each collection, as it does "*".
-_ENGINES = r"\GPU Engine(pid_4_*)\Running Time"
+_SYSTEM_PID = 4
+_ENGINES = rf"\GPU Engine(pid_{_SYSTEM_PID}_*)\Running Time"
 _BUS_ID = re.compile(r"([0-9a-f]{1,8}):([0-9a-f]{1,2}):([0-9a-f]{1,2})\.([0-7])", re.I)
 # The hex in instance names is uppercase; match it either way.
 _LUID = r"luid_0x(?P<high>[0-9a-f]{1,8})_0x(?P<low>[0-9a-f]{1,8})_phys_(?P<phys>\d+)"
@@ -61,7 +62,6 @@ _PROCESS_INSTANCE = re.compile(rf"pid_(?P<pid>\d+)_{_LUID}", re.I)
 _ADAPTER_INSTANCE = re.compile(_LUID, re.I)
 _ENGINE_INSTANCE = re.compile(rf"pid_(?P<pid>\d+)_{_LUID}_eng_\d+_engtype_.*", re.I)
 _VALID_DATA = (0, 1)  # PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA
-_SYSTEM_PID = 4
 _TICKS_PER_SECOND = 10_000_000
 
 _LINKED_ADAPTER = ("the GPU belongs to a linked adapter, whose physical GPUs "
@@ -95,6 +95,13 @@ def adapter_luid(domain: int, address: Address,
         raise LookupError(f"no WDDM adapter is at {where}" if not matches
                           else f"{len(matches)} WDDM adapters report {where}")
     return matches[0]
+
+
+def _luid_at(bus_id: Optional[str], adapters_fn: Callable[[], list]) -> int:
+    """The LUID of the WDDM adapter at NVML's PCI address ``bus_id``."""
+    if bus_id is None:
+        raise LookupError("NVML did not report the GPU's PCI address")
+    return adapter_luid(*parse_bus_id(bus_id), adapters_fn())
 
 
 def _instances(pattern: re.Pattern, samples: list[Sample], luid: int):
@@ -222,9 +229,7 @@ class PagingMonitor:
         try:
             if self._bus_id is None:
                 self._bus_id = self._bus_id_fn()
-                if self._bus_id is None:
-                    raise LookupError("NVML did not report the GPU's PCI address")
-            luid = adapter_luid(*parse_bus_id(self._bus_id), self._adapters_fn())
+            luid = _luid_at(self._bus_id, self._adapters_fn)
             ticks = system_engine_ticks(self._counters.read(), luid)
             error = None
         except Exception as exc:    # anything else would end the thread unseen
@@ -310,9 +315,7 @@ class NonLocalMemory:
         the same reading as its processes, so both describe one device."""
         scope = gpu_scope(self.index)
         try:
-            if bus_id is None:
-                raise LookupError("NVML did not report the GPU's PCI address")
-            luid = adapter_luid(*parse_bus_id(bus_id), self._adapters_fn())
+            luid = _luid_at(bus_id, self._adapters_fn)
             usage = non_local(self._counters.read(), luid)
         except (LookupError, OSError, ValueError) as exc:
             return Observation(None, self.source, error=str(exc), scope=scope)
@@ -426,7 +429,7 @@ def hardware_scheduling(bus_id: str) -> bool:
     """Whether hardware-accelerated GPU scheduling is on for the GPU at
     ``bus_id``. Paging was measured with it on (#34), so acceptance reports
     record it. OSError or LookupError when it cannot be told."""
-    luid = adapter_luid(*parse_bus_id(bus_id), wddm_adapters())
+    luid = _luid_at(bus_id, wddm_adapters)
     with _open_adapters() as (query, handles):
         for found, handle in handles:
             if found == luid:

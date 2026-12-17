@@ -210,9 +210,10 @@ def _normalize_holder(holder: dict) -> dict:
     return normalized
 
 
-def _normalize_holder_map(holders: dict) -> dict:
+def _normalize_holder_map(holders) -> dict:
+    """Valid holders keyed by identity; anything else is dropped."""
     normalized = {}
-    for holder in holders.values():
+    for holder in holders:
         if not isinstance(holder, dict) or holder.get("kind") not in _HOLDER_KINDS:
             continue
         item = _normalize_holder(holder)
@@ -281,15 +282,10 @@ def detect_and_log(current_holders, *, last_seen_path: Path = DEFAULT_LAST_SEEN_
             if prev is None:
                 prev = {"holders": {}}
             domain, domain_existed = _baseline_domain(prev, scope, state_existed)
-            prev_map = _normalize_holder_map(domain["holders"])
-            cur_map = {}
-            for holder in current_holders:
-                if not isinstance(holder, dict) or holder.get("kind") not in kinds:
-                    continue
-                normalized = _normalize_holder(holder)
-                key = normalized.get("key")
-                if key:
-                    cur_map[key] = normalized
+            prev_map = _normalize_holder_map(domain["holders"].values())
+            # Keys carry their kind, and only accepted kinds are read below, so
+            # holders of an unobserved kind may stay in the map.
+            cur_map = _normalize_holder_map(current_holders)
 
             recorded_times = domain.get("observed_at", {})
             if not isinstance(recorded_times, dict):
@@ -382,10 +378,7 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
         with locked(state_path):
             state = load_json(state_path, lambda: {},
                               lambda d: isinstance(d, dict))
-            if effective_scope is None:
-                sample_state = state
-            else:
-                sample_state = _scope_slot(state, effective_scope)
+            sample_state = state if effective_scope is None else _scope_slot(state, effective_scope)
             last = sample_state.get("ts")
             if last:
                 try:

@@ -54,11 +54,6 @@ class OllamaClient:
         # keeps the short timeout: an unreachable Ollama should fail fast.
         self.residency_timeout = residency_timeout
 
-    def _post_generate(self, payload: dict, timeout=None):
-        read_timeout = self.residency_timeout if timeout is None else timeout
-        return self.session.post(self._url("/api/generate"), json=payload,
-                                 timeout=(self.timeout, read_timeout))
-
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"
 
@@ -166,7 +161,8 @@ class OllamaClient:
         started_at, started = iso(wall()), clock()
         response = exception = None
         try:
-            response = self._post_generate(payload, read_timeout)
+            response = self.session.post(self._url("/api/generate"), json=payload,
+                                         timeout=(self.timeout, read_timeout))
         except requests.RequestException as exc:
             exception = type(exc).__name__
         # The request alone: not parsing, not the reconciliation reads below.
@@ -208,7 +204,8 @@ class OllamaClient:
             # Only the final reading may describe residency and the offload.
             row = observed_resident = None
             if reading.known:
-                row = next((r for r in reading.data if canonical_model(r["name"]) == model), None)
+                # observe_loaded already canonicalised every name.
+                row = next((r for r in reading.data if r["name"] == model), None)
                 observed_resident = row is not None
                 if observed_resident == resident and (acknowledged or not resident):
                     return {"ok": True, "outcome": "succeeded", "model": model,

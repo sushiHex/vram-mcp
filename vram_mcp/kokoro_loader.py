@@ -303,18 +303,21 @@ class KokoroLoader:
                        state, 'cleanup_unproven' if state == 'cleanup_unknown' else None,
                        handle, record)
 
+    def _owned(self, owner, handle):
+        """``owner``'s record for ``handle``, or ``None``. Call under the lock."""
+        record = self._records.get(handle) if type(handle) is str else None
+        return record if record is not None and record['owner'] == owner else None
+
     def status(self, owner, handle):
         with self._lock:
-            record = self._records.get(handle) if type(handle) is str else None
-            if record is None or record['owner'] != owner:
+            if (record := self._owned(owner, handle)) is None:
                 return _result('refused', 'refused', 'operation_not_owned')
             self._refresh_locked((record,))
             return self._view(handle, record)
 
     def stop(self, owner, handle):
         with self._lock:
-            record = self._records.get(handle) if type(handle) is str else None
-            if record is None or record['owner'] != owner:
+            if (record := self._owned(owner, handle)) is None:
                 return _result('refused', 'refused', 'operation_not_owned')
             self._settle(record)
             return self._view(handle, record)
