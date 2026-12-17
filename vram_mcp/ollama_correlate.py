@@ -222,25 +222,3 @@ def runner_pid_map(*, list_processes=None, manifests_root: Optional[Path] = None
         return result
     except Exception:
         return {}
-
-
-def find_pid_for_model(
-    model_name: str, *,
-    list_processes=None,
-    manifests_root: Optional[Path] = None,
-) -> Optional[int]:
-    """The OS PID of the ``llama-server`` runner currently serving ``model_name``.
-
-    Kept as public convenience API for single-model lookups; vram-mcp's own
-    server path uses :func:`runner_pid_map` (one process listing + one
-    manifest walk for all models).
-
-    ``None`` if ``model_name`` is falsy, if Ollama isn't running that model,
-    or if correlation fails for any reason (unexpected command-line shape,
-    manifest missing/unparsable).
-    """
-    if not model_name:
-        return None
-    return runner_pid_map(
-        list_processes=list_processes, manifests_root=manifests_root
-    ).get(model_name)

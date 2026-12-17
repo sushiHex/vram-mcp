@@ -49,31 +49,6 @@ def _with_device(nvml, device_index, fn, default):
             pass
 
 
-def nvml_memory(device_index: int = 0, *, nvml=None) -> Optional[dict]:
-    """Accurate VRAM total/used/free/reserved + stable UUID for one GPU.
-
-    Returns ``{"total_mb","used_mb","free_mb","reserved_mb","uuid"}``, or
-    ``None`` if NVML is unavailable / the device index doesn't exist. Uses
-    ``nvmlMemory_v2`` for the ``reserved`` (driver-reserved) field a plain
-    ``nvidia-smi`` query can't give — v1's ``used`` conflates allocated and
-    reserved memory.
-    """
-    if nvml is None:
-        nvml = _default_nvml()
-
-    def _query(nvml, handle):
-        mem = nvml.nvmlDeviceGetMemoryInfo(handle, nvml.nvmlMemory_v2)
-        return {
-            "total_mb": bytes_to_mb(mem.total),
-            "used_mb": bytes_to_mb(mem.used),
-            "free_mb": bytes_to_mb(mem.free),
-            "reserved_mb": bytes_to_mb(mem.reserved),
-            "uuid": nvml.nvmlDeviceGetUUID(handle),
-        }
-
-    return _with_device(nvml, device_index, _query, None)
-
-
 def _pci_bus_id(nvml, handle) -> Optional[str]:
     """The device's PCI bus ID, such as ``"00000000:2D:00.0"``; ``None`` if unknown."""
     try:
@@ -93,27 +68,18 @@ def pci_bus_id(device_index: int = 0, *, nvml=None) -> Optional[str]:
     return _with_device(nvml, device_index, _pci_bus_id, None)
 
 
-def nvml_processes(device_index: int = 0, *, nvml=None) -> list[dict]:
-    """Every process holding VRAM on this GPU: compute AND graphics contexts.
+def observe_processes(
+    index: int = 0, *, nvml=None,
+) -> Observation[list[dict]]:
+    """Every process holding VRAM on one GPU: compute AND graphics contexts.
 
-    Returns ``[{"pid","size_mb","kind"}, ...]``; ``kind`` is ``"compute"`` or
+    Rows are ``{"pid","size_mb","kind"}``; ``kind`` is ``"compute"`` or
     ``"graphics"``. ``size_mb`` is ``None`` when the driver doesn't report
     per-process memory (observed on Windows/WDDM — the PID/kind are still
     useful even without a size). A PID present in both lists is reported
     once, tagged ``"compute"``, with the first non-``None`` size from either
     entry (a WDDM ``None`` in the compute list must not shadow a real size
-    in the graphics list). The compute and graphics queries fail
-    independently — if one is unsupported, the other's results still come
-    back. ``[]`` if NVML is unavailable entirely.
-    """
-    observation = observe_processes(device_index, nvml=nvml)
-    return observation.data or []
-
-
-def observe_processes(
-    index: int = 0, *, nvml=None,
-) -> Observation[list[dict]]:
-    """Observe processes attached to exactly one NVML device.
+    in the graphics list).
 
     Successful empty results remain distinguishable from NVML initialization,
     device lookup, or query failures. Compute and graphics process queries are
@@ -249,26 +215,3 @@ def nvml_busy_map(
         return verdicts
 
     return _with_device(nvml, index, _query, {pid: None for pid in pids})
-
-
-def nvml_busy(
-    pid: int,
-    index: int = 0,
-    *,
-    nvml=None,
-    now_fn=time.time,
-    recent_seconds: float = 5.0,
-) -> Optional[bool]:
-    """Was ``pid`` doing GPU compute recently (windowed, not point-in-time)?
-
-    Thin wrapper over :func:`nvml_busy_map` for a single pid — same semantics:
-    ``True`` if any buffered sample has ``smUtil > 0``, ``False`` if samples
-    exist but all zero, ``None`` if undetermined.
-
-    Kept as public convenience API for external callers checking one pid;
-    vram-mcp's own server path uses :func:`nvml_busy_map` (one NVML session
-    for all pids).
-    """
-    return nvml_busy_map(
-        [pid], index, nvml=nvml, now_fn=now_fn, recent_seconds=recent_seconds,
-    ).get(pid)

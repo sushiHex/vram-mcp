@@ -234,24 +234,7 @@ def test_runner_pid_map_malformed_process_entries_skipped(tmp_path):
     ) == {"qwen3:8b": 9}
 
 
-# ------------------------------------------------------ find_pid_for_model
-
-
-def test_find_pid_for_model_matches_correlated_tag(tmp_path):
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "registry.ollama.ai", "library", "qwen3", "8b", _REAL_DIGEST)
-
-    def fake_list_processes():
-        return [{"pid": 43176, "cmdline":
-                 rf"llama-server.exe --model C:\x\blobs\sha256-{_REAL_DIGEST} --port 1"}]
-
-    pid = oc.find_pid_for_model(
-        "qwen3:8b", list_processes=fake_list_processes, manifests_root=manifests
-    )
-    assert pid == 43176
-
-
-def test_find_pid_for_model_spaced_quoted_path(tmp_path):
+def test_runner_pid_map_survives_a_spaced_quoted_model_path(tmp_path):
     # The original --model\s+(\S+) regex truncated at the first space in a
     # quoted path; digest-anywhere extraction must survive it.
     manifests = tmp_path / "manifests"
@@ -262,68 +245,21 @@ def test_find_pid_for_model_spaced_quoted_path(tmp_path):
             r'"C:\Program Files\Ollama\llama-server.exe" --model '
             rf'"C:\Users\John Smith\.ollama\models\blobs\sha256-{_REAL_DIGEST}" --port 1')}]
 
-    pid = oc.find_pid_for_model(
-        "qwen3:8b", list_processes=fake_list_processes, manifests_root=manifests
-    )
-    assert pid == 314
+    assert oc.runner_pid_map(
+        list_processes=fake_list_processes, manifests_root=manifests
+    ) == {"qwen3:8b": 314}
 
 
-def test_find_pid_for_model_every_alias_matches(tmp_path):
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "registry.ollama.ai", "library",
-                    "hermes-4.3-36b-q4km-32k", "latest", _REAL_DIGEST)
-    _write_manifest(manifests, "hf.co", "NousResearch",
-                    "Hermes-4.3-36B-GGUF", "q4_K_M", _REAL_DIGEST)
-
-    def fake_list_processes():
-        return [{"pid": 999, "cmdline":
-                 rf"llama-server.exe --model /b/sha256-{_REAL_DIGEST}"}]
-
-    for alias in ("hermes-4.3-36b-q4km-32k:latest",
-                  "hf.co/NousResearch/Hermes-4.3-36B-GGUF:q4_K_M"):
-        assert oc.find_pid_for_model(
-            alias, list_processes=fake_list_processes, manifests_root=manifests
-        ) == 999
-
-
-def test_find_pid_for_model_none_name_returns_none(tmp_path):
-    # Guard: a falsy model name never false-matches, even when a runner's
-    # digest fails to resolve to any tag.
-    manifests = tmp_path / "manifests"  # empty → digest resolves to nothing
-
-    def fake_list_processes():
-        return [{"pid": 1, "cmdline": rf"exe --model /b/sha256-{_REAL_DIGEST}"}]
-
-    assert oc.find_pid_for_model(
-        None, list_processes=fake_list_processes, manifests_root=manifests
-    ) is None
-    assert oc.find_pid_for_model(
-        "", list_processes=fake_list_processes, manifests_root=manifests
-    ) is None
-
-
-def test_find_pid_for_model_no_matching_process_returns_none(tmp_path):
+def test_runner_pid_map_ignores_a_runner_whose_digest_matches_no_tag(tmp_path):
     manifests = tmp_path / "manifests"
     _write_manifest(manifests, "registry.ollama.ai", "library", "qwen3", "8b", _REAL_DIGEST)
-    pid = oc.find_pid_for_model(
-        "qwen3:8b", list_processes=lambda: [], manifests_root=manifests
-    )
-    assert pid is None
-
-
-def test_find_pid_for_model_digest_mismatch_returns_none(tmp_path):
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "registry.ollama.ai", "library", "qwen3", "8b", _REAL_DIGEST)
-    other_digest = "b" * 64
 
     def fake_list_processes():
-        return [{"pid": 1, "cmdline":
-                 rf"llama-server.exe --model C:\x\blobs\sha256-{other_digest}"}]
+        return [{"pid": 1, "cmdline": rf"llama-server.exe --model /b/sha256-{'b' * 64}"}]
 
-    pid = oc.find_pid_for_model(
-        "qwen3:8b", list_processes=fake_list_processes, manifests_root=manifests
-    )
-    assert pid is None
+    assert oc.runner_pid_map(
+        list_processes=fake_list_processes, manifests_root=manifests
+    ) == {}
 
 
 # ------------------------------------------------- windows process listing

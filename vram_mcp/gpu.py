@@ -8,9 +8,7 @@ so a stall costs one abandoned thread rather than a hung status call, and
 later reads fail fast until it returns. ``nvidia-smi`` is the fallback when
 NVML fails for any other reason.
 
-The observation API keeps an unavailable collector distinct from a successful
-empty reading.  The legacy :func:`gpu_status` wrapper remains for callers that
-still use ``[]`` as their unknown sentinel.
+An unavailable collector stays distinct from a successful empty reading.
 """
 
 from __future__ import annotations
@@ -179,7 +177,7 @@ def _run(cmd: list[str], timeout: float = 5) -> str:
     """Run ``cmd`` and return stdout. Raises on non-zero exit / missing binary.
 
     Isolated in its own function so tests can monkeypatch it (or callers can
-    pass their own ``runner`` to :func:`gpu_status`).
+    pass their own ``runner`` to :func:`observe_gpu`).
     """
     result = subprocess.run(
         cmd,
@@ -270,38 +268,3 @@ def _observe_smi(index: int, run: Callable[..., str]) -> Observation[list[dict]]
             None, source, error=f"GPU index {index} was not reported", scope=scope,
         )
     return Observation(selected, source, scope=scope)
-
-
-def gpu_status(
-    runner: Optional[Callable[..., str]] = None,
-    device_index: int = 0,
-) -> list[dict]:
-    """Compatibility wrapper returning the selected GPU row or ``[]``.
-
-    Each entry includes ``index``, stable ``uuid``, ``name``, and total/used/free
-    MB. Only ``device_index`` is returned, preventing another GPU's free memory
-    from satisfying a target for the selected device.
-
-    Returns ``[]`` on any failure — ``nvidia-smi`` absent (FileNotFoundError),
-    timeout, non-zero exit, or an unparseable line — which the caller reads as
-    "VRAM unknown" while model operations still work.
-
-    ``runner`` is an injectable ``cmd -> stdout`` callable for testing; defaults
-    to the real subprocess-backed :func:`_run`.
-    """
-    observation = observe_gpu(device_index, runner)
-    return observation.data or []
-
-
-def max_free_mb(gpus: list[dict]) -> Optional[int]:
-    """Free MB from a selected-GPU snapshot; ``None`` when unavailable.
-
-    The historical name is retained for compatibility. Multiple rows are
-    rejected because pooling or maximizing across unrelated devices makes an
-    unsafe capacity decision.
-    """
-    if not gpus:
-        return None
-    if len(gpus) != 1:
-        raise ValueError("expected telemetry for exactly one selected GPU")
-    return gpus[0]["free_mb"]
