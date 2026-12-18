@@ -18,12 +18,12 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ._util import (
-    STATE_DIR, locked as _locked, iso as _iso, parse_iso as _parse_iso,
+    STATE_DIR, ensure_dir, locked as _locked, iso as _iso, parse_iso as _parse_iso,
     save_json_atomic, utc_now as _default_now, _try_lock, _unlock,
 )
 from .models import canonical_model
 from .observations import gpu_scope
-from .validation import is_count, nonblank_text, positive_gb, positive_ttl_seconds
+from .validation import is_count, is_nonblank, nonblank_text, positive_gb, positive_ttl_seconds
 
 _DEFAULT_PATH = STATE_DIR / "claims.json"
 # Bumped only by a change older clients could not honour safely; they then
@@ -136,7 +136,7 @@ def _load(path: Path) -> dict:
     # Unmarked ledgers predate the marker, so they are protocol 1 for good —
     # never "whatever this version speaks", which would reinterpret old data.
     protocol = data.get("protocol", 1)
-    if isinstance(protocol, bool) or not isinstance(protocol, int) or protocol < 1:
+    if not is_count(protocol) or protocol < 1:
         raise ValueError(f"claim ledger has invalid protocol: {path}")
     if protocol > _PROTOCOL:
         raise ValueError(
@@ -170,7 +170,7 @@ def _operation_lock_path(path: Path, model: str) -> Path:
 
 def _try_operation_lock(path: Path, model: str) -> int | None:
     lock_path = _operation_lock_path(path, model)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(lock_path.parent)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     try:
         _try_lock(fd)
@@ -219,7 +219,7 @@ def _operation_view(path: Path, record: dict, now: datetime) -> dict:
     else:
         lifecycle = "in_flight"
     pending_until = record.get("pending_until")
-    if not isinstance(pending_until, str) or not pending_until.strip():
+    if not is_nonblank(pending_until):
         pending_until = record["expires_at"]
     outcome = "unknown" if lifecycle == "unknown" else None
     retry_count = _count(record.get("retry_count"))
@@ -333,7 +333,7 @@ def claim_view(record: dict) -> dict | None:
         return None
     kind = "reservation" if canonical.get("kind") == "reservation" else "model"
     claim_id = canonical.get("claim_id")
-    if not isinstance(claim_id, str) or not claim_id.strip():
+    if not is_nonblank(claim_id):
         claim_id = None
     model = canonical.get("model") if kind == "model" else None
     text_fields = {
@@ -517,6 +517,18 @@ def list_claims(
     return _active_claims(_load(path), now, target)
 
 
+def read_snapshot(
+    *, path: Optional[Path] = None, now_fn: Callable[[], datetime] = _default_now,
+) -> tuple[list[dict], list[dict]]:
+    """Active claims and every operation record from one read, changing nothing.
+
+    Unlike ``list_coordination`` this neither prunes nor saves, so an expired
+    operation whose owner may still be live stays in the answer.
+    """
+    data = _load(path or _DEFAULT_PATH)
+    return _active_claims(data, now_fn()), data["operations"]
+
+
 def list_coordination(
     model: Optional[str] = None, *, path: Optional[Path] = None,
     now_fn: Callable[[], datetime] = _default_now,
@@ -563,7 +575,7 @@ def begin_operation(
     model = canonical_model(model)
     kind = nonblank_text(kind, "kind")
     scope = nonblank_text(scope, "scope")
-    if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds <= 0:
+    if not is_count(lease_seconds) or lease_seconds <= 0:
         raise ValueError("lease_seconds must be a positive whole number of seconds")
     now = now_fn()
     fd = None

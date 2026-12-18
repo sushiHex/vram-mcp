@@ -11,11 +11,11 @@ import math
 import time
 from typing import Callable, Optional
 
-from ._util import BYTES_PER_MB, bytes_to_mb
+from ._util import bytes_to_mb
 from .claims import LEDGER_ERRORS
 from .models import canonical_model
 from .observations import Observation
-from .validation import is_count
+from .validation import is_count, is_finite_number, positive_gb
 
 _MB_PER_GB = 1024
 
@@ -148,20 +148,6 @@ def unmonitored_runtimes(others: list[dict]) -> list[dict]:
             and p["name"].lower().removesuffix(".exe") in _RUNTIME_NAMES]
 
 
-def other_processes(process_table: list[dict], exclude_pids: set) -> list[dict]:
-    """Every VRAM holder in ``process_table`` that isn't an already-listed
-    Ollama model.
-
-    Takes an already-materialized table rather than the reader function on
-    purpose: the caller samples the (expensive — ~1 s on Windows) source ONCE
-    and feeds the same rows to both this view and ``pressure``. When this
-    function called the reader itself, the filtered list was the only thing
-    anyone had, and the runner's spill silently vanished from the pressure
-    verdict.
-    """
-    return [p for p in process_table if p["pid"] not in exclude_pids]
-
-
 def runner_offloads(loaded: list[dict], snap: Snapshot) -> dict[int, int]:
     """Runner PID → the MB that model DELIBERATELY placed on the CPU backend.
 
@@ -178,8 +164,6 @@ def runner_offloads(loaded: list[dict], snap: Snapshot) -> dict[int, int]:
     """
     out: dict[int, int] = {}
     for m in loaded:
-        if not isinstance(m, dict):
-            continue
         pid = snap.pid_for(m.get("name"))
         if pid is None:
             continue
@@ -212,8 +196,6 @@ def pressure(gpus: list[dict], loaded: list[dict], process_table: list[dict],
     explained_mb = 0
     unexplained_mb = 0
     for p in process_table:
-        if not isinstance(p, dict):
-            continue
         non_local = p.get("non_local_mb") or 0
         if non_local <= 0:
             continue
@@ -233,7 +215,7 @@ def pressure(gpus: list[dict], loaded: list[dict], process_table: list[dict],
         non_local_mb = non_local_total_mb
     offloaded = [
         m["name"] for m in loaded
-        if isinstance(m, dict) and m.get("offloaded_to_cpu") and m.get("name")
+        if m.get("offloaded_to_cpu") and m.get("name")
     ]
 
     if paging is not None and paging.get("sustained"):
@@ -313,8 +295,8 @@ def combined_status(
                 None, coordination_source, error=str(exc)).metadata()
         if snap is not None:
             loaded, resolved_pids = attach_coordination(loaded, snap)
-        # The SAME snapshot answers both questions, so the pid map is walked
-        # once: which PIDs are runners, and how much offload each explains.
+            # The SAME snapshot answers both questions, so the pid map is walked
+            # once: which PIDs are runners, and how much offload each explains.
             offloads = runner_offloads(loaded, snap)
     result = {
         "gpus": gpus,
@@ -341,13 +323,13 @@ def combined_status(
         if not isinstance(process_reading, Observation):
             process_reading = Observation(process_reading, "processes")
         if process_reading.scope and gpu_reading.scope and process_reading.scope != gpu_reading.scope:
-            process_reading = Observation(None, process_reading.source, error="GPU scope mismatch",
-                                          scope=process_reading.scope)
+            process_reading = Observation.unavailable(process_reading.source, "GPU scope mismatch",
+                                                      scope=process_reading.scope)
         observations["processes"] = process_reading.metadata()
         full_table = process_reading.data if process_reading.known else []
         gaps = process_reading.gaps or {}
         totals = process_reading.totals or {}
-        result["other_processes"] = (other_processes(full_table, resolved_pids)
+        result["other_processes"] = ([p for p in full_table if p["pid"] not in resolved_pids]
                                      if process_reading.known else None)
         result["unmonitored_runtimes"] = (unmonitored_runtimes(result["other_processes"])
                                           if process_reading.known else None)
@@ -357,7 +339,7 @@ def combined_status(
         pressure_models = [row for row in loaded if snap is not None
                            and snap.pid_for(row["name"]) in selected_pids]
     if paging_fn is None:
-        paging_reading = Observation(None, "paging", error=_NO_PAGING_READER)
+        paging_reading = Observation.unavailable("paging", _NO_PAGING_READER)
     else:
         paging_reading = paging_fn()
         observations["paging"] = paging_reading.metadata()
@@ -425,23 +407,19 @@ def reserved_mb(all_claims: list[dict]) -> int:
     reservation here is live. Malformed records are skipped rather than
     raising — one unusable record must not break a status call.
 
-    Non-positive sizes are skipped too, even though ``claims.reserve`` already
-    rejects them: the ledger is a plain JSON file anyone can hand-edit, and a
+    Sizes ``claims.reserve`` would refuse are skipped too, with the same
+    validator: the ledger is a plain JSON file anyone can hand-edit, and a
     negative ``gb`` would SUBTRACT from the total — letting one record cancel
-    another session's reservation. ``not (value > 0)`` also excludes NaN, which
-    would otherwise poison the sum.
+    another session's reservation — while NaN would poison the sum.
     """
     total = 0.0
     for record in all_claims:
         if not isinstance(record, dict) or record.get("kind") != "reservation":
             continue
         try:
-            value = float(record["gb"])
-        except (KeyError, TypeError, ValueError):
+            total += positive_gb(record["gb"])
+        except (KeyError, ValueError):
             continue
-        if not math.isfinite(value) or not value > 0:
-            continue
-        total += value
     return int(round(total * _MB_PER_GB))
 
 
@@ -501,7 +479,7 @@ KV_BYTES_PER_ELEMENT = 2
 
 
 def _positive_int(value) -> Optional[int]:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    return value if is_count(value) and value > 0 else None
 
 
 def kv_cache_mb(model_info, num_ctx: int,
@@ -553,7 +531,7 @@ def kv_cache_mb(model_info, num_ctx: int,
         key_dim = key_dim or embedding // head_count
         value_dim = value_dim or embedding // head_count
     total = num_ctx * parallel * layer_heads * (key_dim + value_dim) * KV_BYTES_PER_ELEMENT
-    return -(-total // BYTES_PER_MB), None
+    return bytes_to_mb(total, round_up=True), None
 
 
 def ensure_free(
@@ -572,7 +550,7 @@ def ensure_free(
     protocol, outside the ledger lock. Stop on unknown capacity or an uncertain
     mutation; a blind retry could interrupt another session's work.
     """
-    if isinstance(target_gb, bool) or not isinstance(target_gb, (int, float)) or not math.isfinite(target_gb) or target_gb <= 0:
+    if not is_finite_number(target_gb) or target_gb <= 0:
         raise ValueError("gb must be a positive finite number")
     if not math.isfinite(target_gb * _MB_PER_GB):
         raise ValueError("gb is too large to express as megabytes")

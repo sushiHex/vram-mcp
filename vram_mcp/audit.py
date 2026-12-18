@@ -11,10 +11,11 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 from ._util import (
-    STATE_DIR, append_jsonl_capped, iso, load_json, locked, parse_iso, read_jsonl,
+    STATE_DIR, append_jsonl_capped, iso, iter_jsonl_newest_first, load_json, locked, parse_iso,
     save_json_atomic, utc_now as _default_now,
 )
 from .models import canonical_model
@@ -90,24 +91,28 @@ def log_action(*, action: str, target: str, kind: str, actor: str = "unknown",
 
 
 def read_events(*, model: str | None = None, type: str | None = None,
-                limit: int = 50, since: str | None = None,
-                scope: str | None = None,
+                limit: int | None = 50, since: str | None = None,
+                scope: str | None = None, oldest_first: bool = False,
                 path: Path = DEFAULT_EVENTS_PATH) -> list[dict]:
-    """Recent events, newest-first, optionally filtered by their fields."""
-    rows = read_jsonl(path)
-    if model is not None:
-        canonical = _canonical_target(model, "ollama")
-        rows = [r for r in rows
-                if (_canonical_target(r.get("target"), r.get("kind")) == canonical
-                    if r.get("kind") == "ollama" else r.get("target") == model)]
-    if type is not None:
-        rows = [r for r in rows if r.get("type") == type]
-    if since is not None:
-        rows = [r for r in rows if r.get("ts", "") >= since]  # ISO-Z sorts lexically
-    if scope is not None:
-        rows = [r for r in rows if r.get("scope") == scope]
-    rows.reverse()
-    return rows[:limit]
+    """Recent events, newest-first unless ``oldest_first``, optionally
+    filtered by their fields. ``limit=None`` returns every match.
+
+    The log is walked newest-first and parsed lazily, so a small ``limit``
+    decodes only as far back as its matches reach."""
+    canonical = _canonical_target(model, "ollama") if model is not None else None
+
+    def wanted(r) -> bool:
+        return ((model is None
+                 or (_canonical_target(r.get("target"), r.get("kind")) == canonical
+                     if r.get("kind") == "ollama" else r.get("target") == model))
+                and (type is None or r.get("type") == type)
+                and (since is None or r.get("ts", "") >= since)  # ISO-Z sorts lexically
+                and (scope is None or r.get("scope") == scope))
+
+    rows = list(islice(filter(wanted, iter_jsonl_newest_first(path)), limit))
+    if oldest_first:
+        rows.reverse()
+    return rows
 
 
 def meaningful_holders(loaded_models, process_table, threshold_mb: int) -> list[dict]:
@@ -232,11 +237,6 @@ def _observation_time(value, fallback: datetime) -> datetime:
     return when.astimezone(timezone.utc)
 
 
-def _observation_iso(when: datetime) -> str:
-    """Preserve source precision so near-concurrent reads order correctly."""
-    return when.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def _baseline_domain(state: dict, scope: str | None,
                      default_existed: bool) -> tuple[dict, bool]:
     """Return a baseline domain and whether it existed before this read."""
@@ -328,7 +328,8 @@ def detect_and_log(current_holders, *, last_seen_path: Path = DEFAULT_LAST_SEEN_
                 prev_map = {key: h for key, h in prev_map.items()
                             if h.get("kind") != kind}
                 prev_map.update(new_for_kind)
-                recorded_times[kind] = _observation_iso(source_time)
+                # Source precision, so near-concurrent reads order correctly.
+                recorded_times[kind] = iso(source_time, "microseconds")
                 initialized_set.add(kind)
 
             # Baseline is saved BEFORE we release the last_seen lock, so a
@@ -357,10 +358,9 @@ def detect_and_log(current_holders, *, last_seen_path: Path = DEFAULT_LAST_SEEN_
 def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_SECONDS,
                      state_path: Path = DEFAULT_SAMPLE_PATH,
                      log_path: Path = DEFAULT_EVENTS_PATH,
-                     now_fn=_default_now, cap: int = 5000,
-                     scope: str | None = None) -> bool:
+                     now_fn=_default_now, cap: int = 5000) -> bool:
     """Append one ``type="sample"`` event, at most once per ``interval_seconds``
-    for each scope across all sessions.
+    for each scope (the sample's own ``scope`` key) across all sessions.
 
     The throttle matters: ``events.jsonl`` is capped, and an unthrottled sample
     on every status call would evict the action/disappearance events that carry
@@ -373,12 +373,12 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
     try:
         if not isinstance(sample, dict):
             return False
-        effective_scope = scope if scope is not None else sample.get("scope")
+        scope = sample.get("scope")
         now = now_fn()
         with locked(state_path):
             state = load_json(state_path, lambda: {},
                               lambda d: isinstance(d, dict))
-            sample_state = state if effective_scope is None else _scope_slot(state, effective_scope)
+            sample_state = state if scope is None else _scope_slot(state, scope)
             last = sample_state.get("ts")
             if last:
                 try:
@@ -397,8 +397,6 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
     # nothing here may escape to the caller.
     try:
         event = {**sample, "ts": iso(now), "type": "sample"}
-        if effective_scope is not None:
-            event["scope"] = effective_scope
         with locked(log_path):
             append_jsonl_capped(log_path, event, cap)
     except Exception:
@@ -418,14 +416,14 @@ def summarize_samples(rows: list[dict]) -> dict:
     value presented as the current one is a lie, where ``None`` ("unknown") is
     merely a gap.
     """
-    values = [r.get("free_mb") for r in rows
-              if isinstance(r, dict) and isinstance(r.get("free_mb"), int)]
+    def free_mb(row):
+        value = row.get("free_mb") if isinstance(row, dict) else None
+        return value if isinstance(value, int) else None
+
+    values = [v for r in rows if (v := free_mb(r)) is not None]
     thrashing = sum(1 for r in rows
                     if isinstance(r, dict) and r.get("state") == "thrashing")
-    newest = rows[-1] if rows else None
-    latest = (newest.get("free_mb")
-              if isinstance(newest, dict) and isinstance(newest.get("free_mb"), int)
-              else None)
+    latest = free_mb(rows[-1]) if rows else None
     if not values:
         return {"count": len(rows), "direction": "unknown",
                 "min_free_mb": None, "max_free_mb": None,

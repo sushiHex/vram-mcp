@@ -10,6 +10,7 @@ import requests
 from ._util import bytes_to_mb, iso, utc_now
 from .observations import Observation
 from .models import canonical_model
+from .validation import is_count, is_nonblank
 
 _UNAVAILABLE = "Ollama unavailable or invalid response"
 
@@ -22,7 +23,7 @@ def _offload(row: Optional[dict]) -> dict:
     model reporting no size proves nothing about where it lives.
     """
     size, vram = (row or {}).get("size"), (row or {}).get("size_vram")
-    if not all(type(v) is int and v >= 0 for v in (size, vram)) or vram > size or size == 0:
+    if not all(map(is_count, (size, vram))) or vram > size or size == 0:
         return {"offloaded_mb": None, "partial_fit": None}
     return {"offloaded_mb": bytes_to_mb(size - vram), "partial_fit": vram < size}
 
@@ -97,8 +98,7 @@ class OllamaClient:
     def observe_loaded(self) -> Observation[list[dict]]:
         rows = self._models("/api/ps")
         if rows is None or any(
-            not isinstance(row, dict) or not isinstance(row.get("name"), str)
-            or not row["name"].strip() for row in rows
+            not isinstance(row, dict) or not is_nonblank(row.get("name")) for row in rows
         ):
             return self._observed("/api/ps", error=_UNAVAILABLE)
         try:
@@ -113,7 +113,7 @@ class OllamaClient:
             return self._observed("/api/tags", error=_UNAVAILABLE)
         sizes = {}
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"].strip():
+            if not isinstance(row, dict) or not is_nonblank(row.get("name")):
                 return self._observed("/api/tags", error="Invalid model entry")
             size = bytes_to_mb(row.get("size"))
             if size is not None and size > 0:

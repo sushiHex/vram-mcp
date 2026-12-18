@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 BYTES_PER_MB = 1024 * 1024
 
@@ -36,11 +36,12 @@ def nvml_text(value):
     return value.decode() if isinstance(value, bytes) else value
 
 
-def bytes_to_mb(value) -> Optional[int]:
+def bytes_to_mb(value, *, round_up: bool = False) -> Optional[int]:
     """Best-effort bytes → whole MB; ``None`` on missing/garbage input, which
-    callers report as "unreported" rather than as zero."""
+    callers report as "unreported" rather than as zero. ``round_up`` counts a
+    partial MB as a whole one, for amounts that must not be understated."""
     try:
-        return int(value) // BYTES_PER_MB
+        return -(-int(value) // BYTES_PER_MB) if round_up else int(value) // BYTES_PER_MB
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -63,8 +64,8 @@ _REPLACE_ATTEMPTS = 10
 _REPLACE_RETRY_SLEEP = 0.02
 
 
-def iso(dt: datetime) -> str:
-    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+def iso(dt: datetime, timespec: str = "seconds") -> str:
+    return dt.isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def parse_iso(text: str) -> datetime:
@@ -119,6 +120,14 @@ def _governs(fd: int, lock_path: Path) -> bool:
     return (held.st_ino, held.st_dev) == (named.st_ino, named.st_dev)
 
 
+def ensure_dir(directory: Path) -> None:
+    """Create ``directory`` if missing. Checks first: on Windows ``mkdir`` of
+    an existing directory costs ~0.6 ms, ~50x an ``is_dir``, and every ledger
+    and audit write passes through here."""
+    if not directory.is_dir():
+        directory.mkdir(parents=True, exist_ok=True)
+
+
 @contextmanager
 def locked(path: Path, timeout: float = 5.0, poll: float = 0.05):
     """Serialize access through an OS-backed sibling lock file.
@@ -146,7 +155,7 @@ def locked(path: Path, timeout: float = 5.0, poll: float = 0.05):
     fire; when one does, a foreign writer is a fact rather than an inference.
     """
     lock_path = path.with_suffix(path.suffix + ".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(path.parent)
     deadline = time.monotonic() + timeout
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     acquired = False
@@ -249,30 +258,40 @@ def _replace(tmp: Path, path: Path) -> None:
 
 
 def save_json_atomic(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(path.parent)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     _replace(tmp, path)
 
 
-def _parse_jsonl(text: str) -> list:
-    out = []
-    for line in text.splitlines():
+def _parse_lines(lines) -> Iterator:
+    """Each line's JSON value, lazily; blank and unparsable lines are skipped."""
+    for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
-            out.append(json.loads(line))
+            yield json.loads(line)
         except ValueError:
             continue
-    return out
+
+
+def _read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
 
 
 def read_jsonl(path: Path) -> list:
-    try:
-        return _parse_jsonl(path.read_text(encoding="utf-8"))
-    except OSError:
-        return []
+    return list(_parse_lines(_read_lines(path)))
+
+
+def iter_jsonl_newest_first(path: Path) -> Iterator:
+    """A JSONL file's values from the last line back, parsed only as far as the
+    caller reads: a caller that wants the newest few rows of a capped log
+    skips decoding the thousands behind them, which is most of the cost."""
+    return _parse_lines(reversed(_read_lines(path)))
 
 
 def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
@@ -281,7 +300,7 @@ def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
 
     Pruning below the cap leaves room for the next appends: a log held at
     exactly ``cap`` would be parsed and rewritten whole on every append."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(path.parent)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
     try:
@@ -292,7 +311,7 @@ def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
     # only a prune, which drops unparsable lines as it goes, parses it.
     if data.count(b"\n") <= cap:
         return
-    kept = _parse_jsonl(data.decode("utf-8", errors="replace"))[-(cap - cap // 10):]
+    kept = list(_parse_lines(data.decode("utf-8", errors="replace").splitlines()))[-(cap - cap // 10):]
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
     try:

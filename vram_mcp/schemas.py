@@ -88,15 +88,12 @@ class ClaimResult(CoordinationBase):
     expires_at: str | None
 
 
-class ReserveResult(CoordinationBase):
-    claim_id: str | None
-    expires_at: str | None
+class ReserveResult(ClaimResult):
     gb: float | None
 
 
-class RenewResult(CoordinationBase):
-    claim_id: str | None
-    expires_at: str | None
+class RenewResult(ClaimResult):
+    pass
 
 
 class ReleaseResult(CoordinationBase):

@@ -39,6 +39,7 @@ from typing import Optional
 
 from . import winproc
 from ._util import run_capture
+from .validation import is_count
 
 _BLOB_DIGEST_RE = re.compile(r"sha256-([0-9a-f]{64})", re.IGNORECASE)
 _MODEL_LAYER_MEDIA_TYPE = "application/vnd.ollama.image.model"
@@ -181,7 +182,7 @@ def runner_pid_map(*, list_processes=None, manifests_root: Optional[Path] = None
         for proc in processes:
             pid = proc.get("pid")
             cmdline = proc.get("cmdline")
-            if not isinstance(pid, int) or not isinstance(cmdline, str):
+            if not is_count(pid) or not isinstance(cmdline, str):
                 continue
             for digest in _extract_blob_digests(cmdline):
                 for tag in digest_tags.get(digest, ()):

@@ -33,6 +33,7 @@ everywhere. Tests inject the adapter list and the counter samples.
 from __future__ import annotations
 
 import ctypes
+import functools
 import re
 import threading
 import time
@@ -279,7 +280,7 @@ class PagingMonitor:
                          f"({window.seconds:.0f} of {PAGING_SECONDS:.0f} s)")
             else:
                 return Observation(window, self.source, scope=scope)
-        return Observation(None, self.source, error=error, scope=scope)
+        return Observation.unavailable(self.source, error, scope=scope)
 
 
 def system_engine_ticks(counters: dict[str, list[Sample]], luid: int) -> dict[str, int]:
@@ -318,7 +319,7 @@ class NonLocalMemory:
             luid = _luid_at(bus_id, self._adapters_fn)
             usage = non_local(self._counters.read(), luid)
         except (LookupError, OSError, ValueError) as exc:
-            return Observation(None, self.source, error=str(exc), scope=scope)
+            return Observation.unavailable(self.source, str(exc), scope=scope)
         return Observation(usage, self.source, scope=scope)
 
 
@@ -373,7 +374,12 @@ _PDH_MORE_DATA = 0x800007D2
 _PDH_NO_DATA = 0x800007D5
 
 
+@functools.cache
 def _library(name: str):
+    """One handle per DLL for the process. Each ``WinDLL`` builds its own
+    function-pointer class and cyclic cache, so loading per call, as the
+    once-a-second paging sampler would, leaves garbage every second.
+    A failed load raises and is not cached."""
     try:
         return ctypes.WinDLL(name)
     except (AttributeError, OSError) as exc:   # AttributeError: not Windows

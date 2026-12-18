@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import secrets
@@ -18,6 +17,7 @@ from pathlib import Path
 
 from . import claims, core
 from .observations import gpu_scope
+from .validation import is_finite_number
 
 # Reviewed Hermes worker: parent HANDLE watchdog starts before any CUDA import.
 # Source authority: sushiHex/hermes-realtime, worker at a65f654db0770289e44332d7e399f388aa1b8340.
@@ -102,7 +102,7 @@ def read_profile(path):
             and type(p['gpu_uuid']) is str
             and re.fullmatch(r'GPU-[A-Za-z0-9-]{8,80}', p['gpu_uuid']), 'profile_device')
     gb = p['reserve_gb']
-    require(type(gb) in (int, float) and math.isfinite(gb) and 0 < gb <= 128,
+    require(is_finite_number(gb) and 0 < gb <= 128,
             'profile_capacity')
     require(type(p['headroom_mb']) is int and 1024 <= p['headroom_mb'] <= 131072,
             'profile_capacity')
@@ -202,7 +202,7 @@ class KokoroLoader:
                         and gpu['index'] == p['gpu_index'] and gpu.get('uuid') == p['gpu_uuid'],
                         'device_mismatch')
                 free = gpu.get('free_mb')
-                require(type(free) in (int, float) and math.isfinite(free) and free >= 0,
+                require(is_finite_number(free) and free >= 0,
                         'gpu_unknown')
                 active = self._ledger('list_claims')
                 require(any(r.get('claim_id') == reservation for r in active),

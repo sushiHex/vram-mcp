@@ -3,7 +3,7 @@
 import pytest
 
 from vram_mcp import core, wddm
-from vram_mcp.observations import Observation
+from vram_mcp.observations import Observation, gpu_scope
 
 
 _MB = 1024 * 1024
@@ -19,12 +19,12 @@ SUSTAINED_PAGING = {"sustained": True, "active_seconds": 8, "seconds": 10,
 def paging_fn(*percents):
     """A paging collector whose window holds ``percents`` (quiet by default)."""
     window = wddm.Paging(tuple((1.0, p) for p in (percents or (0.0,) * 10)))
-    return lambda: Observation(window, "wddm:pdh", scope="gpu:index=0")
+    return lambda: Observation(window, "wddm:pdh", scope=gpu_scope(0))
 
 
 def paging_gap(error):
     """A paging collector that could not read the driver."""
-    return lambda: Observation(None, "wddm:pdh", error=error, scope="gpu:index=0")
+    return lambda: Observation.unavailable("wddm:pdh", error, scope=gpu_scope(0))
 
 
 def gb_bytes(gb):
@@ -51,16 +51,6 @@ class FakeOllama:
         return {"model": model, "ok": ok, "outcome": "succeeded" if ok else "failed"}
 
 
-def gpu_fn_const(free_mb):
-    """gpu_status_fn returning a single GPU with fixed free VRAM."""
-    def _fn():
-        if free_mb is None:
-            return []
-        return [{"index": 0, "name": "GPU", "total_mb": 24000,
-                 "used_mb": 24000 - free_mb, "free_mb": free_mb}]
-    return _fn
-
-
 def gpu_fn_sequence(free_values):
     """gpu_status_fn yielding a new free value on each successive call."""
     calls = {"i": 0}
@@ -74,6 +64,11 @@ def gpu_fn_sequence(free_values):
         return [{"index": 0, "name": "GPU", "total_mb": 24000,
                  "used_mb": 24000 - val, "free_mb": val}]
     return _fn
+
+
+def gpu_fn_const(free_mb):
+    """gpu_status_fn returning a single GPU with fixed free VRAM."""
+    return gpu_fn_sequence([free_mb])
 
 
 # ---- combined_status --------------------------------------------------------
@@ -129,7 +124,7 @@ def test_combined_status_no_gpu():
 def test_failed_model_read_is_unknown_not_empty_or_healthy():
     class Unavailable(FakeOllama):
         def observe_loaded(self):
-            return Observation(None, "ollama", error="offline")
+            return Observation.unavailable("ollama", "offline")
     status = core.combined_status(gpu_fn_const(6000), Unavailable())
     assert status["loaded"] is None
     assert status["pressure"]["state"] == "unknown"
@@ -138,15 +133,15 @@ def test_failed_model_read_is_unknown_not_empty_or_healthy():
 
 def test_unrelated_gpu_does_not_hide_selected_device_pressure():
     reading = Observation([{"index": 0, "free_mb": 128}, {"index": 1, "free_mb": 24000}],
-                          "gpu", scope="gpu:index=0")
+                          "gpu", scope=gpu_scope(0))
     status = core.combined_status(lambda: reading, FakeOllama())
     assert status["free_mb"] == 128
     assert status["pressure"]["state"] == "tight"
 
 
 def test_other_device_process_reading_cannot_invent_local_spill():
-    gpu = Observation([{"index": 0, "free_mb": 2048}], "gpu", scope="gpu:index=0")
-    processes = Observation([{"pid": 10, "non_local_mb": 8000}], "nvml", scope="gpu:index=1")
+    gpu = Observation([{"index": 0, "free_mb": 2048}], "gpu", scope=gpu_scope(0))
+    processes = Observation([{"pid": 10, "non_local_mb": 8000}], "nvml", scope=gpu_scope(1))
     status = core.combined_status(lambda: gpu, FakeOllama(), procinfo_fn=lambda: processes)
     assert status["other_processes"] is None
     assert status["pressure"]["non_local_mb"] is None
@@ -241,17 +236,6 @@ def test_attach_coordination_nameless_row_stays_unattributed():
     assert result[0]["claims"] == []
     assert result[0]["busy"] is None
     assert resolved == set()
-
-
-# ---- other_processes ------------------------------------------------------------
-
-def test_other_processes_excludes_known_ollama_pids():
-    procs = [
-        {"pid": 100, "size_mb": 500, "kind": "compute"},
-        {"pid": 200, "size_mb": 300, "kind": "graphics"},
-    ]
-    result = core.other_processes(procs, exclude_pids={100})
-    assert result == [{"pid": 200, "size_mb": 300, "kind": "graphics"}]
 
 
 # ---- pressure ---------------------------------------------------------------
@@ -537,7 +521,7 @@ def test_missing_residency_is_reported_before_missing_paging_coverage():
     whichever branch happens to run first."""
     class _Blind:
         def observe_loaded(self):
-            return Observation(None, "ollama:/api/ps", error="transport down")
+            return Observation.unavailable("ollama:/api/ps", "transport down")
 
     status = core.combined_status(
         lambda: GPUS_OK, _Blind(), procinfo_fn=lambda: [],
@@ -625,7 +609,7 @@ def test_sustained_paging_is_thrashing_even_without_other_coverage():
     downgrade it."""
     class _Blind:
         def observe_loaded(self):
-            return Observation(None, "ollama:/api/ps", error="transport down")
+            return Observation.unavailable("ollama:/api/ps", "transport down")
 
     status = core.combined_status(
         lambda: GPUS_OK, _Blind(), procinfo_fn=_blind_to_non_local(),
@@ -842,7 +826,7 @@ def test_combined_status_flags_runners_the_configured_ollama_does_not_serve():
 def test_combined_status_leaves_unmonitored_runtimes_unknown_without_a_process_table():
     status = core.combined_status(
         gpu_fn_const(8000), FakeOllama([]),
-        procinfo_fn=lambda: Observation(None, "procs", error="unavailable"))
+        procinfo_fn=lambda: Observation.unavailable("procs", "unavailable"))
     assert status["unmonitored_runtimes"] is None
 
 
@@ -895,11 +879,8 @@ def test_combined_status_reads_paging_once_and_forwards_its_summary():
 def test_combined_status_has_no_spill_threshold_parameter():
     """The non-local threshold was retired with the verdict it gated."""
     assert not hasattr(core, "SPILL_THRESHOLD_MB")
-    try:
+    with pytest.raises(TypeError):
         core.combined_status(lambda: GPUS_OK, FakeOllama([]), spill_threshold_mb=128)
-    except TypeError:
-        return
-    raise AssertionError("spill_threshold_mb must no longer be accepted")
 
 
 def test_combined_status_reads_only_the_ledger_when_nothing_is_loaded():

@@ -10,8 +10,9 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from _fakes import FakeResidencyBackend, kill_owner
 from vram_mcp import core, server, wddm
-from vram_mcp.observations import Observation
+from vram_mcp.observations import Observation, gpu_scope
 
 # Captured before any fixture replaces it, for tests that need the real one.
 _REAL_COMBINED_STATUS = core.combined_status
@@ -105,7 +106,7 @@ class _StubPaging:
     """A paging monitor whose window is quiet (non-sustained)."""
 
     def observe(self):
-        return Observation(wddm.Paging(((1.0, 0.0),) * 10), "wddm:pdh", scope="gpu:index=0")
+        return Observation(wddm.Paging(((1.0, 0.0),) * 10), "wddm:pdh", scope=gpu_scope(0))
 
 
 def _capture_combined_status(monkeypatch):
@@ -146,15 +147,14 @@ def test_the_spill_knob_is_gone():
     assert not hasattr(server, "_SPILL_MB")
 
 
-def test_reserve_tool_surfaces_a_rejected_gb_as_a_structured_error(monkeypatch, tmp_path):
+def test_reserve_tool_surfaces_a_rejected_gb_as_a_structured_error(tmp_path):
     """A bad argument must degrade like every other ledger failure — an
     {ok: False, summary} payload, never a raw traceback through MCP.
 
-    The ledger path is redirected explicitly: this call reaches the REAL
-    ``_claims.reserve``, and it writes nothing today only because validation
-    happens to run before the lock is taken. Relying on that ordering would let
-    a future reshuffle quietly start editing the user's live claims.json."""
-    monkeypatch.setattr(server._claims, "_DEFAULT_PATH", tmp_path / "claims.json")
+    This call reaches the REAL ``_claims.reserve``, and it writes nothing today
+    only because validation happens to run before the lock is taken. The
+    autouse fixture redirects the ledger path, so a future reshuffle of that
+    ordering cannot start editing the user's live claims.json."""
     result = server._reserve_impl(-8.0, "sneaky", "cancel yours", 60, None)
     assert result["ok"] is False
     assert "gb" in result["summary"]
@@ -171,34 +171,23 @@ def test_trend_empty_window_names_missing_gpu_readings_as_a_cause(monkeypatch):
     assert "VRAM_MCP_AUDIT=0" in text
 
 
-class _StubResidency:
-    """An Ollama stand-in that reports a known, empty residency."""
-
-    base_url = "http://ollama.test:11434"
-
-    def __init__(self, rows):
-        self._rows = list(rows)
-
-    def observe_loaded(self):
-        return Observation(self._rows, "ollama:/api/ps")
-
-    def ps(self):
-        return list(self._rows)
-
-
-def test_status_summary_says_why_pressure_is_unknown(monkeypatch):
-    """`summary` is the line an agent reads before the payload. "pressure:
-    unknown." alone gives it nothing to act on, and which evidence was missing
-    is the entire content of that verdict — so the detail belongs inline."""
+def _idle_status_sources(monkeypatch):
     monkeypatch.setattr(server, "_gpu_reading",
                         lambda: [{"index": 0, "total_mb": 24576,
                                   "used_mb": 4000, "free_mb": 20576}])
     monkeypatch.setattr(server, "_procinfo_table",
                         lambda: Observation([], "procs",
                                             coverage={"non_local_memory": True}))
-    monkeypatch.setattr(server, "_paging", None)
-    monkeypatch.setattr(server, "_ollama", _StubResidency([]))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend())
     monkeypatch.setattr(server, "_run_detection", lambda status: None)
+
+
+def test_status_summary_says_why_pressure_is_unknown(monkeypatch):
+    """`summary` is the line an agent reads before the payload. "pressure:
+    unknown." alone gives it nothing to act on, and which evidence was missing
+    is the entire content of that verdict — so the detail belongs inline."""
+    _idle_status_sources(monkeypatch)
+    monkeypatch.setattr(server, "_paging", None)
 
     status = server._vram_status_impl()
     assert status["pressure"]["state"] == "unknown"
@@ -208,15 +197,8 @@ def test_status_summary_says_why_pressure_is_unknown(monkeypatch):
 
 def test_status_summary_stays_terse_when_pressure_is_ok(monkeypatch):
     """"No VRAM pressure detected." adds nothing to "pressure: ok"."""
-    monkeypatch.setattr(server, "_gpu_reading",
-                        lambda: [{"index": 0, "total_mb": 24576,
-                                  "used_mb": 4000, "free_mb": 20576}])
-    monkeypatch.setattr(server, "_procinfo_table",
-                        lambda: Observation([], "procs",
-                                            coverage={"non_local_memory": True}))
+    _idle_status_sources(monkeypatch)
     monkeypatch.setattr(server, "_paging", _StubPaging())
-    monkeypatch.setattr(server, "_ollama", _StubResidency([]))
-    monkeypatch.setattr(server, "_run_detection", lambda status: None)
 
     status = server._vram_status_impl()
     assert status["pressure"]["state"] == "ok"
@@ -226,6 +208,7 @@ def test_status_summary_stays_terse_when_pressure_is_ok(monkeypatch):
 def test_status_summary_names_runtimes_outside_the_configured_ollama(monkeypatch):
     """The 2026-10-27 case: another Ollama's runner held 18.7 GB under a claim,
     `loaded` was empty, and an agent proposed killing it."""
+    _idle_status_sources(monkeypatch)
     monkeypatch.setattr(server, "_gpu_reading",
                         lambda: [{"index": 0, "total_mb": 24576,
                                   "used_mb": 21374, "free_mb": 2953}])
@@ -233,24 +216,11 @@ def test_status_summary_names_runtimes_outside_the_configured_ollama(monkeypatch
         [{"pid": 86776, "size_mb": None, "name": "llama-server.exe", "kind": "compute"}],
         "procs", coverage={"non_local_memory": True}))
     monkeypatch.setattr(server, "_paging", _StubPaging())
-    monkeypatch.setattr(server, "_ollama", _StubResidency([]))
-    monkeypatch.setattr(server, "_run_detection", lambda status: None)
 
     status = server._vram_status_impl()
     assert status["unmonitored_runtimes"] == [{"pid": 86776, "name": "llama-server.exe"}]
     assert "llama-server.exe (pid 86776)" in status["summary"]
     assert "list_claims" in status["summary"]
-
-
-def _idle_status_sources(monkeypatch):
-    monkeypatch.setattr(server, "_gpu_reading",
-                        lambda: [{"index": 0, "total_mb": 24576,
-                                  "used_mb": 4000, "free_mb": 20576}])
-    monkeypatch.setattr(server, "_procinfo_table",
-                        lambda: Observation([], "procs",
-                                            coverage={"non_local_memory": True}))
-    monkeypatch.setattr(server, "_ollama", _StubResidency([]))
-    monkeypatch.setattr(server, "_run_detection", lambda status: None)
 
 
 @pytest.mark.parametrize("impl", ["_vram_status_impl", "_list_loaded_impl"])
@@ -365,7 +335,6 @@ def test_invalid_cmdline_chars_is_refused_without_collecting_status(monkeypatch,
 @pytest.fixture
 def warm_env(monkeypatch):
     """A GPU with 20 GB free and one 8 GB reservation held by another session."""
-    monkeypatch.setattr(server._audit, "log_action", lambda **kwargs: None)
     monkeypatch.setattr(core, "combined_status", lambda *a, **k: {
         "gpus": [], "loaded": [], "free_mb": 20000, "pressure": {}, "observations": {}})
     monkeypatch.setattr(server, "_active_claims", lambda: (
@@ -778,22 +747,6 @@ def test_warm_forced_reports_no_admission_verdict(warm_env):
     assert result["reason"] is None
 
 
-class _SchemaBackend:
-    base_url = "http://ollama.test:11434"
-
-    def __init__(self, outcome):
-        self.outcome = outcome
-
-    def change_residency(self, model, _keep_alive, *, resident, **_request):
-        return {
-            "ok": self.outcome == "succeeded",
-            "outcome": self.outcome,
-            "model": model,
-            "resident": resident if self.outcome == "succeeded" else None,
-            "detail": f"fake {self.outcome} result",
-        }
-
-
 def _validate_tool_output(name, result):
     tool = server.mcp._tool_manager.get_tool(name)
     assert tool is not None
@@ -804,24 +757,17 @@ def _validate_tool_output(name, result):
 
 
 def test_coordination_tools_publish_and_validate_stable_outputs(monkeypatch):
-    names = ["claim", "reserve", "renew", "release", "list_claims",
-             "unload", "warm", "ensure_free"]
-    for name in names:
-        tool = server.mcp._tool_manager.get_tool(name)
-        assert tool is not None
-        assert tool.fn_metadata.output_schema is not None
-
-    monkeypatch.setattr(server, "_ollama", _SchemaBackend("succeeded"))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend())
     success = server._unload_impl("success", True, "tester")
     _validate_tool_output("unload", success)
     assert success["outcome"] == "succeeded"
 
-    monkeypatch.setattr(server, "_ollama", _SchemaBackend("failed"))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend(outcome="failed"))
     failed = server._unload_impl("failed", True, "tester")
     _validate_tool_output("unload", failed)
     assert failed["outcome"] == "failed"
 
-    monkeypatch.setattr(server, "_ollama", _SchemaBackend("unknown"))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend(outcome="unknown"))
     unknown = server._unload_impl("uncertain", True, "tester")
     _validate_tool_output("unload", unknown)
     assert unknown["outcome"] == "unknown"
@@ -864,7 +810,7 @@ def test_coordination_tools_publish_and_validate_stable_outputs(monkeypatch):
 
 
 def test_coordination_refusal_fields_survive_structured_output(monkeypatch):
-    monkeypatch.setattr(server, "_ollama", _SchemaBackend("succeeded"))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend())
     pending = server._claims.begin_operation("other", "warm", True)
     try:
         result = server._warm_impl("target", "5m", "tester", True)
@@ -907,7 +853,7 @@ def test_can_warm_free_mb_survives_structured_output(warm_env):
 
 
 def test_cleanup_warning_and_model_survive_structured_output(monkeypatch):
-    monkeypatch.setattr(server, "_ollama", _SchemaBackend("succeeded"))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend())
     def fail_cleanup(*args, **kwargs):
         raise OSError("cleanup unavailable")
     monkeypatch.setattr(server._claims, "finish_operation", fail_cleanup)
@@ -917,9 +863,7 @@ def test_cleanup_warning_and_model_survive_structured_output(monkeypatch):
         assert result["model"] == "warning:latest"
         assert "cleanup unavailable" in result["coordination_warning"]
     finally:
-        fd = server._claims._OPERATION_LOCKS.pop(result["operation_id"], None)
-        if fd is not None:
-            server._claims._release_operation_lock(fd)
+        kill_owner(result["operation_id"])
 
 
 def test_action_audit_uses_reason_when_detail_is_empty(monkeypatch):
@@ -962,14 +906,20 @@ def test_invalid_trend_window_is_structured_error(hours):
     assert server._trend_impl(hours)["outcome"] == "refused"
 
 
+def _oldest_first(rows):
+    """A read_events stand-in that insists on the whole window, oldest-first."""
+    def read_events(**kwargs):
+        assert kwargs["oldest_first"] is True and kwargs["limit"] is None
+        return rows
+    return read_events
+
+
 def test_trend_caps_returned_samples(monkeypatch):
     """trend() output lands in an agent's context window; 10k raw rows would
     flood it. The summary still covers every row."""
     rows = [{"ts": f"2026-07-19T00:00:{i % 60:02d}Z", "type": "sample",
              "free_mb": 1000 + i, "state": "ok"} for i in range(500)]
-    # read_events is newest-first; _trend_impl reverses to oldest-first.
-    monkeypatch.setattr(server._audit, "read_events",
-                        lambda **kwargs: list(reversed(rows)))
+    monkeypatch.setattr(server._audit, "read_events", _oldest_first(rows))
     result = server._trend_impl(1.0)
     assert result["count"] == 500                 # summary saw everything
     assert len(result["samples"]) == server._TREND_SAMPLE_CAP
@@ -988,11 +938,11 @@ def test_trend_does_not_flag_truncation_when_everything_fits(monkeypatch):
 
 
 def test_trend_summary_says_unknown_when_the_newest_sample_has_no_value(monkeypatch):
-    rows = [{"ts": "2026-07-19T00:00:01Z", "type": "sample", "free_mb": None,
+    rows = [{"ts": "2026-07-19T00:00:00Z", "type": "sample", "free_mb": 900,
              "state": "ok"},
-            {"ts": "2026-07-19T00:00:00Z", "type": "sample", "free_mb": 900,
-             "state": "ok"}]  # newest-first, as read_events returns
-    monkeypatch.setattr(server._audit, "read_events", lambda **kwargs: rows)
+            {"ts": "2026-07-19T00:00:01Z", "type": "sample", "free_mb": None,
+             "state": "ok"}]
+    monkeypatch.setattr(server._audit, "read_events", _oldest_first(rows))
     result = server._trend_impl(1.0)
     assert result["latest_free_mb"] is None
     assert "now unknown" in result["summary"]

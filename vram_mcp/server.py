@@ -37,7 +37,7 @@ from ._util import iso, utc_now
 from .gpu import observe_gpu
 from .models import canonical_model
 from .observations import Observation, gpu_scope
-from .validation import nonblank_text
+from .validation import is_count, is_finite_number, is_nonblank, nonblank_text
 from .ollama import OllamaClient
 from .ollama_correlate import runner_pid_map
 from .schemas import (
@@ -245,7 +245,23 @@ def _as_boundary(value) -> str | None:
     and out of a caller's retry arithmetic, rather than letting it become a
     time that sorts strangely or crashes the comparison.
     """
-    return value if isinstance(value, str) and value.strip() else None
+    return value if is_nonblank(value) else None
+
+
+# A Go duration Ollama accepts ("5m", "1h30m", "0.5h"), or -1 for forever.
+_KEEP_ALIVE = re.compile(r"-1|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h))+")
+
+
+def _valid_keep_alive(value) -> bool:
+    """A keep-alive that keeps the model loaded: -1, or a non-zero duration.
+    Zero means evict, which is ``unload``'s job, not ``warm``'s."""
+    return (isinstance(value, str) and _KEEP_ALIVE.fullmatch(value) is not None
+            and any(c in "123456789" for c in value))
+
+
+def _latest_boundary(values) -> str | None:
+    """The latest valid retry boundary among ``values``, or ``None``."""
+    return max(filter(None, map(_as_boundary, values)), default=None)
 
 
 def _empty_for(annotation) -> Any:
@@ -376,11 +392,14 @@ def _cap_cmdlines(rows: list[dict] | None, chars: int | None) -> list[dict] | No
     return capped
 
 
+def _refused(summary: str, **fields) -> dict:
+    """A request refused before any work, in the shape every tool reports it."""
+    return {"ok": False, "outcome": "refused", "summary": summary, **fields}
+
+
 def _vram_status_impl(cmdline_chars: int | None = _CMDLINE_CHARS) -> dict:
-    if cmdline_chars is not None and (not isinstance(cmdline_chars, int)
-                                      or isinstance(cmdline_chars, bool) or cmdline_chars < 0):
-        return {"ok": False, "outcome": "refused",
-                "summary": "cmdline_chars must be a non-negative integer, or null for whole command lines"}
+    if cmdline_chars is not None and not is_count(cmdline_chars):
+        return _refused("cmdline_chars must be a non-negative integer, or null for whole command lines")
     status = _full_status()
     # Detection and audit labels read the whole command lines; only the
     # returned view is capped.
@@ -441,7 +460,7 @@ async def vram_status(
 
 def _list_loaded_impl() -> dict:
     status = core.combined_status(
-        lambda: Observation(None, "gpu", error="Not collected", scope=gpu_scope(_GPU_INDEX)),
+        lambda: Observation.unavailable("gpu", "Not collected", scope=gpu_scope(_GPU_INDEX)),
         _ollama, snapshot_fn=_snapshot,
     )
     _run_detection(status)
@@ -520,32 +539,27 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
             blocking = slot.get("operations") or []
             return _action_result(
                 kind, model, by, force, slot,
-                pending_until=max(
-                    filter(None, (_as_boundary(op.get("pending_until"))
-                                  for op in blocking)),
-                    default=None),
+                pending_until=_latest_boundary(op.get("pending_until") for op in blocking),
             )
         operation_id = slot["operation_id"]
         result = {"ok": False, "outcome": "unknown", "detail": "Operation interrupted"}
-        result_reason: Optional[str] = None
         try:
             result = perform(model)
-            reason_value = result.get("reason")
-            result_reason = reason_value if isinstance(reason_value, str) else None
         except LEDGER_ERRORS as exc:
             result = {"ok": False, "outcome": "refused", "detail": str(exc)}
         finally:
+            reason = result.get("reason")
             try:
                 finished = _claims.finish_operation(
                     operation_id, uncertain=result["outcome"] == "unknown",
-                    reason=result_reason,
+                    reason=reason if isinstance(reason, str) else None,
                 )
                 slot["expires_at"] = finished.get("expires_at", slot["expires_at"])
             except LEDGER_ERRORS as exc:
                 result["coordination_warning"] = f"Operation slot cleanup failed: {exc}"
         if result["outcome"] == "unknown":
+            # _coordination_result makes the boundary the retry time too.
             result["pending_until"] = slot["expires_at"]
-            result["retry_after"] = slot["expires_at"]
         return _action_result(
             kind, model, by, force, result, operation_id=operation_id,
             pending_until=_as_boundary(result.get("pending_until")),
@@ -629,8 +643,7 @@ def _ensure_free_result(result: dict) -> dict:
     ]
     normalized = _coordination_result(
         EnsureFreeResult, result,
-        pending_until=max(filter(None, (_as_boundary(attempt["pending_until"])
-                                        for attempt in attempts)), default=None),
+        pending_until=_latest_boundary(attempt["pending_until"] for attempt in attempts),
     )
     normalized["attempts"] = attempts
     return normalized
@@ -682,16 +695,15 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
                num_ctx: int | None = None, timeout_seconds: float | None = None,
                strict_fit: bool = False, num_parallel: int = 1) -> dict:
     # A zero duration is an eviction and must go through unload protection.
-    if not isinstance(keep_alive, str) or not re.fullmatch(r"(?:-1|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h))+)", keep_alive) or not any(c in "123456789" for c in keep_alive):
+    if not _valid_keep_alive(keep_alive):
         return _warm_refused(
             "invalid_keep_alive",
             "keep_alive must be a positive duration (e.g. 5m) or -1; use unload() to evict", model)
     if num_ctx is not None and (type(num_ctx) is not int or not 1 <= num_ctx <= _MAX_NUM_CTX):
         return _warm_refused(
             "invalid_num_ctx", f"num_ctx must be a whole number from 1 to {_MAX_NUM_CTX}", model)
-    if timeout_seconds is not None and (
-            isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
-            or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= _MAX_LOAD_TIMEOUT):
+    if timeout_seconds is not None and not (
+            is_finite_number(timeout_seconds) and 0 < timeout_seconds <= _MAX_LOAD_TIMEOUT):
         return _warm_refused(
             "invalid_timeout",
             f"timeout_seconds must be positive and at most {_MAX_LOAD_TIMEOUT}", model)
@@ -832,7 +844,7 @@ async def warm(
 
 # ── claim tools ──────────────────────────────────────────────────────────────
 
-def _ledger_call(verb: str, fn, *args) -> dict:
+def _ledger_call(verb: str, fn, *args, **kwargs) -> dict:
     """Run a ledger write with the shared failure policy in one place.
 
     Returns ``{"result": <fn's return>}`` on success, or ``{"error": {ok:
@@ -840,7 +852,7 @@ def _ledger_call(verb: str, fn, *args) -> dict:
     degrades identically instead of surfacing a raw traceback. A rejected
     argument (``reserve(gb=-8)``) gets the same readable shape as a busy lock."""
     try:
-        return {"result": fn(*args)}
+        return {"result": fn(*args, **kwargs)}
     except LEDGER_ERRORS as e:
         return {"error": {"ok": False, "summary": f"{verb} failed: {e}"}}
 
@@ -884,12 +896,7 @@ async def claim(model: str, owner: str, purpose: str, ttl_seconds: int = 3600) -
 
 def _reserve_impl(gb: float, owner: str, purpose: str, ttl_seconds: int,
                   pid: Optional[int]) -> dict:
-    # _ledger_call applies fn(*args) positionally, but reserve's `pid` is
-    # keyword-only — so hand it a zero-arg lambda instead of the bare function.
-    outcome = _ledger_call(
-        "Reserve",
-        lambda: _claims.reserve(gb, owner, purpose, ttl_seconds, pid=pid),
-    )
+    outcome = _ledger_call("Reserve", _claims.reserve, gb, owner, purpose, ttl_seconds, pid=pid)
     if "error" in outcome:
         return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None, gb=None)
     result = _settled({**outcome["result"], "ok": True}, None, gb=gb)
@@ -955,8 +962,7 @@ async def release(claim_id: str) -> ReleaseResult:
 def _list_claims_impl(model: Optional[str]) -> dict:
     outcome = _ledger_call("List claims", _claims.list_coordination, model)
     if "error" in outcome:
-        return {"ok": False, "outcome": "refused", "claims": [], "operations": [],
-                "summary": outcome["error"]["summary"]}
+        return _refused(outcome["error"]["summary"], claims=[], operations=[])
     state = outcome["result"]
     return {"ok": True, "outcome": "succeeded", **state,
             "summary": f"{len(state['claims'])} active claim(s), "
@@ -991,13 +997,13 @@ async def advise() -> dict:
 
 def _history_impl(model, type_, limit, since) -> dict:
     try:
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 5000:
+        if not (is_count(limit) and 1 <= limit <= 5000):
             raise ValueError("limit must be between 1 and 5000")
         model = canonical_model(model) if model is not None else None
         events = _audit.read_events(model=model, type=type_, limit=limit,
                                     since=since, path=_audit.DEFAULT_EVENTS_PATH)
     except ValueError as exc:
-        return {"ok": False, "outcome": "refused", "summary": str(exc)}
+        return _refused(str(exc))
     return {"events": events, "summary": f"{len(events)} event(s)."}
 
 
@@ -1012,11 +1018,11 @@ async def history(model: str | None = None, type: str | None = None,
 
 
 def _trend_impl(hours: float) -> dict:
-    if not isinstance(hours, (int, float)) or not math.isfinite(hours) or not 0 < hours <= 876000:
-        return {"ok": False, "outcome": "refused", "summary": "hours must be positive, finite, and at most 876000"}
+    if not (is_finite_number(hours) and 0 < hours <= 876000):
+        return _refused("hours must be positive, finite, and at most 876000")
     since = iso(utc_now() - timedelta(hours=hours))
-    rows = _audit.read_events(type="sample", limit=10_000, since=since, scope=gpu_scope(_GPU_INDEX))
-    rows.reverse()  # read_events is newest-first; the summarizer needs oldest-first
+    rows = _audit.read_events(type="sample", limit=None, since=since,
+                              scope=gpu_scope(_GPU_INDEX), oldest_first=True)
     summary = _audit.summarize_samples(rows)
     if summary["count"] == 0:
         # Name every reason a window can be empty, not just the two knobs: a

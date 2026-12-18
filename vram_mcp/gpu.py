@@ -49,7 +49,7 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
             "uuid": nvml_text(nvml.nvmlDeviceGetUUID(handle)),
             "name": nvml_text(nvml.nvmlDeviceGetName(handle)),
             "total_mb": bytes_to_mb(mem.total),
-            "used_mb": -(-mem.used // BYTES_PER_MB),
+            "used_mb": -(-mem.used // BYTES_PER_MB),  # garbage raises: falls back to nvidia-smi
             "free_mb": bytes_to_mb(mem.free),
         }
     finally:

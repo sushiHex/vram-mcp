@@ -1,4 +1,6 @@
 """Tests for vram_mcp.audit — event log + diff detector, real tmp_path files."""
+import functools
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -41,6 +43,23 @@ def test_read_events_newest_first_and_limit(tmp_path):
         clk.tick(1)
     got = audit.read_events(limit=2, path=p)
     assert [e["target"] for e in got] == ["c:latest", "b:latest"]
+    # Oldest-first keeps the SAME newest rows, just in time order.
+    got = audit.read_events(limit=2, oldest_first=True, path=p)
+    assert [e["target"] for e in got] == ["b:latest", "c:latest"]
+    got = audit.read_events(limit=None, oldest_first=True, path=p)
+    assert [e["target"] for e in got] == ["a:latest", "b:latest", "c:latest"]
+    assert len(audit.read_events(limit=None, path=p)) == 3
+
+
+def test_read_events_decodes_only_as_far_back_as_the_limit_needs(tmp_path, monkeypatch):
+    p = tmp_path / "events.jsonl"
+    p.write_text("".join(json.dumps({"type": "action", "target": f"m{i}"}) + "\n"
+                         for i in range(100)), encoding="utf-8")
+    decoded = []
+    real_loads = json.loads
+    monkeypatch.setattr(json, "loads", lambda s: decoded.append(s) or real_loads(s))
+    assert [e["target"] for e in audit.read_events(limit=2, path=p)] == ["m99", "m98"]
+    assert len(decoded) == 2
 
 
 def test_read_events_filter_by_model_and_type(tmp_path):
@@ -87,6 +106,15 @@ def _holder(key, target, kind, size_mb=None):
     return {"key": key, "target": target, "kind": kind, "size_mb": size_mb}
 
 
+def _detector(tmp_path, clk=None):
+    """detect_and_log bound to temp last_seen/events files and a clock."""
+    clk = clk or _clock()
+    log = tmp_path / "events.jsonl"
+    detect = functools.partial(audit.detect_and_log, last_seen_path=tmp_path / "last_seen.json",
+                               log_path=log, now_fn=clk)
+    return detect, log, clk
+
+
 def test_meaningful_holders_all_models_plus_big_processes():
     loaded = [{"name": "qwen3:8b"}]
     procs = [{"pid": 100, "size_mb": 14492, "name": "python.exe", "cmdline": "python train.py", "kind": "compute"},
@@ -109,20 +137,19 @@ def test_process_holder_label_never_carries_the_command_line(name, label):
 
 
 def test_detect_first_run_sets_baseline_no_events(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
+    detect, log, clk = _detector(tmp_path)
     holders = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    emitted = audit.detect_and_log(holders, last_seen_path=ls, log_path=log, now_fn=_clock())
+    emitted = detect(holders)
     assert emitted == []                       # no false "everything disappeared"
     assert audit.read_events(path=log) == []
 
 
 def test_detect_disappearance_of_process_is_unattributed(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     p = [_holder("process:100", "python.exe train_lora_kg.py", "process", 14492)]
-    audit.detect_and_log(p, last_seen_path=ls, log_path=log, now_fn=clk)   # baseline
+    detect(p)   # baseline
     clk.tick(30)
-    emitted = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)  # gone
+    emitted = detect([])  # gone
     assert len(emitted) == 1
     e = emitted[0]
     assert e["type"] == "disappeared" and e["kind"] == "process"
@@ -131,120 +158,99 @@ def test_detect_disappearance_of_process_is_unattributed(tmp_path):
 
 
 def test_detect_ollama_disappearance_attributed_to_recent_unload(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     m = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    audit.detect_and_log(m, last_seen_path=ls, log_path=log, now_fn=clk)   # baseline
+    detect(m)   # baseline
     clk.tick(2)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
                      actor="retro-repo", now_fn=clk, path=log)             # our action
     clk.tick(1)
-    emitted = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)
+    emitted = detect([])
     assert emitted[0]["cause"] == "self_action" and emitted[0]["actor"] == "retro-repo"
 
 
 def test_detect_ollama_disappearance_without_action_is_external(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     m = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    audit.detect_and_log(m, last_seen_path=ls, log_path=log, now_fn=clk)
+    detect(m)
     clk.tick(30)
-    emitted = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)
+    emitted = detect([])
     assert emitted[0]["cause"] == "external"
 
 
 def test_detect_appearance_logged(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
-    audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)  # empty baseline
+    detect, log, clk = _detector(tmp_path)
+    detect([])  # empty baseline
     m = [_holder("ollama:llama3.2", "llama3.2", "ollama")]
-    emitted = audit.detect_and_log(m, last_seen_path=ls, log_path=log, now_fn=clk)
+    emitted = detect(m)
     assert emitted[0]["type"] == "appeared" and emitted[0]["target"] == "llama3.2:latest"
 
 
 def test_detect_corrupt_baseline_treated_as_first_run_no_storm(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
+    ls = tmp_path / "last_seen.json"
+    detect, log, clk = _detector(tmp_path)
     ls.write_text("garbage {", encoding="utf-8")
-    clk = _clock()
     p = [_holder("process:100", "python train.py", "process", 14492)]
-    emitted = audit.detect_and_log(p, last_seen_path=ls, log_path=log, now_fn=clk)
+    emitted = detect(p)
     assert emitted == []                       # corrupt baseline -> fresh first run, no storm
     assert audit.read_events(path=log) == []
     clk.tick(30)
-    gone = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)
+    gone = detect([])
     assert len(gone) == 1
     assert gone[0]["type"] == "disappeared" and gone[0]["cause"] == "unattributed"
 
 
 def test_detect_valid_empty_baseline_still_fires_appeared(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
+    ls = tmp_path / "last_seen.json"
+    detect, log, clk = _detector(tmp_path)
     ls.write_text('{"holders": {}}', encoding="utf-8")
-    clk = _clock()
     m = [_holder("ollama:llama3.2", "llama3.2", "ollama")]
-    emitted = audit.detect_and_log(m, last_seen_path=ls, log_path=log, now_fn=clk)
+    emitted = detect(m)
     assert len(emitted) == 1
     assert emitted[0]["type"] == "appeared" and emitted[0]["target"] == "llama3.2:latest"
 
 
 def test_detect_second_session_does_not_double_log(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     m = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    audit.detect_and_log(m, last_seen_path=ls, log_path=log, now_fn=clk)
+    detect(m)
     clk.tick(30)
-    audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)  # session A logs it
-    again = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)  # session B
+    detect([])  # session A logs it
+    again = detect([])  # session B
     assert again == []  # already gone from last_seen -> nothing to re-log
 
 
 def test_unsuccessful_actions_never_claim_a_disappearance(tmp_path):
     for outcome in ("refused", "failed", "unknown"):
         case = tmp_path / outcome
-        ls, log = case / "last_seen.json", case / "events.jsonl"
-        clk = _clock()
+        detect, log, clk = _detector(case)
         holder = [_holder("ollama:llama3.2", "llama3.2", "ollama")]
-        audit.detect_and_log(holder, last_seen_path=ls, log_path=log, now_fn=clk)
+        detect(holder)
         clk.tick(2)
         audit.log_action(action="unload", target="llama3.2", kind="ollama",
                          outcome=outcome, now_fn=clk, path=log)
         clk.tick(1)
-        [event] = audit.detect_and_log(
-            [], last_seen_path=ls, log_path=log, now_fn=clk,
-            observed_kinds={"ollama"},
-        )
+        [event] = detect([], observed_kinds={"ollama"})
         assert event["cause"] == "external"
 
 
 def test_unavailable_and_partial_reads_preserve_last_good_baseline(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     holders = [
         _holder("ollama:qwen3:8b", "qwen3:8b", "ollama"),
         _holder("process:100", "python train.py", "process", 12000),
     ]
-    audit.detect_and_log(holders, last_seen_path=ls, log_path=log, now_fn=clk)
+    detect(holders)
 
     clk.tick(10)
-    assert audit.detect_and_log(
-        None, last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"ollama"},
-    ) == []
+    assert detect(None, observed_kinds={"ollama"}) == []
     # Ollama succeeded with an empty result; process telemetry was unavailable.
-    [ollama_gone] = audit.detect_and_log(
-        [], last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"ollama"},
-    )
+    [ollama_gone] = detect([], observed_kinds={"ollama"})
     assert ollama_gone["kind"] == "ollama"
 
     clk.tick(10)
-    assert audit.detect_and_log(
-        [holders[1]], last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"process"},
-    ) == []
-    [process_gone] = audit.detect_and_log(
-        [], last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"process"},
-    )
+    assert detect([holders[1]], observed_kinds={"process"}) == []
+    [process_gone] = detect([], observed_kinds={"process"})
     assert process_gone["kind"] == "process"
 
 
@@ -277,48 +283,33 @@ def test_stale_source_timestamp_cannot_regress_baseline(tmp_path):
 
 
 def test_scoped_baselines_do_not_cross_contaminate(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     holder = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    audit.detect_and_log(holder, last_seen_path=ls, log_path=log, now_fn=clk,
-                         observed_kinds={"ollama"}, scope="ollama:a")
-    audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk,
-                         observed_kinds={"ollama"}, scope="ollama:b")
+    detect(holder, observed_kinds={"ollama"}, scope="ollama:a")
+    detect([], observed_kinds={"ollama"}, scope="ollama:b")
     clk.tick(20)
-    [gone] = audit.detect_and_log(
-        [], last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"ollama"}, scope="ollama:a",
-    )
+    [gone] = detect([], observed_kinds={"ollama"}, scope="ollama:a")
     assert gone["scope"] == "ollama:a"
-    assert audit.detect_and_log(
-        [], last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"ollama"}, scope="ollama:b",
-    ) == []
+    assert detect([], observed_kinds={"ollama"}, scope="ollama:b") == []
 
 
 def test_action_from_another_scope_cannot_claim_disappearance(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     holder = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    audit.detect_and_log(holder, last_seen_path=ls, log_path=log, now_fn=clk,
-                         observed_kinds={"ollama"}, scope="http://ollama-a")
+    detect(holder, observed_kinds={"ollama"}, scope="http://ollama-a")
     clk.tick(2)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
                      outcome="succeeded", scope="http://ollama-b",
                      now_fn=clk, path=log)
     clk.tick(1)
-    [event] = audit.detect_and_log(
-        [], last_seen_path=ls, log_path=log, now_fn=clk,
-        observed_kinds={"ollama"}, scope="http://ollama-a",
-    )
+    [event] = detect([], observed_kinds={"ollama"}, scope="http://ollama-a")
     assert event["cause"] == "external"
 
 
 def test_legacy_ok_action_attributes_canonical_bare_name(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     holder = [_holder("ollama:llama3.2", "llama3.2", "ollama")]
-    audit.detect_and_log(holder, last_seen_path=ls, log_path=log, now_fn=clk)
+    detect(holder)
     clk.tick(2)
     log.write_text(
         '{"ts":"2026-07-16T18:00:02Z","type":"action","kind":"ollama",'
@@ -326,21 +317,20 @@ def test_legacy_ok_action_attributes_canonical_bare_name(tmp_path):
         encoding="utf-8",
     )
     clk.tick(1)
-    [event] = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)
+    [event] = detect([])
     assert event["target"] == "llama3.2:latest"
     assert event["cause"] == "self_action" and event["actor"] == "legacy"
 
 
 def test_future_successful_action_is_not_used_for_attribution(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    clk = _clock()
+    detect, log, clk = _detector(tmp_path)
     holder = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    audit.detect_and_log(holder, last_seen_path=ls, log_path=log, now_fn=clk)
+    detect(holder)
     future = _T0 + timedelta(seconds=30)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
                      outcome="succeeded", now_fn=lambda: future, path=log)
     clk.tick(1)
-    [event] = audit.detect_and_log([], last_seen_path=ls, log_path=log, now_fn=clk)
+    [event] = detect([])
     assert event["cause"] == "external"
 
 
@@ -386,18 +376,10 @@ def test_sample_written_after_interval(tmp_path):
 def test_sample_throttle_and_history_are_scoped(tmp_path):
     log, state = tmp_path / "e.jsonl", tmp_path / "s.json"
     now = datetime(2026, 7, 19, 12, 0, 0, tzinfo=timezone.utc)
-    assert audit.maybe_log_sample(
-        _sample(), state_path=state, log_path=log, now_fn=lambda: now,
-        scope="gpu:0",
-    ) is True
-    assert audit.maybe_log_sample(
-        _sample(), state_path=state, log_path=log, now_fn=lambda: now,
-        scope="gpu:1",
-    ) is True
-    assert audit.maybe_log_sample(
-        _sample(), state_path=state, log_path=log, now_fn=lambda: now,
-        scope="gpu:0",
-    ) is False
+    for scope, written in (("gpu:0", True), ("gpu:1", True), ("gpu:0", False)):
+        assert audit.maybe_log_sample(
+            {**_sample(), "scope": scope}, state_path=state, log_path=log,
+            now_fn=lambda: now) is written
     assert len(audit.read_events(type="sample", scope="gpu:0", path=log)) == 1
     assert len(audit.read_events(type="sample", scope="gpu:1", path=log)) == 1
 
