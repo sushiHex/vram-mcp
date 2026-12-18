@@ -3,7 +3,7 @@
 import pytest
 
 from vram_mcp import core, wddm
-from vram_mcp.observations import Observation
+from vram_mcp.observations import Observation, gpu_scope
 
 
 _MB = 1024 * 1024
@@ -19,12 +19,12 @@ SUSTAINED_PAGING = {"sustained": True, "active_seconds": 8, "seconds": 10,
 def paging_fn(*percents):
     """A paging collector whose window holds ``percents`` (quiet by default)."""
     window = wddm.Paging(tuple((1.0, p) for p in (percents or (0.0,) * 10)))
-    return lambda: Observation(window, "wddm:pdh", scope="gpu:index=0")
+    return lambda: Observation(window, "wddm:pdh", scope=gpu_scope(0))
 
 
 def paging_gap(error):
     """A paging collector that could not read the driver."""
-    return lambda: Observation(None, "wddm:pdh", error=error, scope="gpu:index=0")
+    return lambda: Observation.unavailable("wddm:pdh", error, scope=gpu_scope(0))
 
 
 def gb_bytes(gb):
@@ -45,15 +45,10 @@ class FakeOllama:
         self.unloaded.append(model)
         return True
 
-
-def gpu_fn_const(free_mb):
-    """gpu_status_fn returning a single GPU with fixed free VRAM."""
-    def _fn():
-        if free_mb is None:
-            return []
-        return [{"index": 0, "name": "GPU", "total_mb": 24000,
-                 "used_mb": 24000 - free_mb, "free_mb": free_mb}]
-    return _fn
+    def evict(self, model):
+        """An ``ensure_free`` evict_fn: unload, and report it as server does."""
+        ok = self.unload(model)
+        return {"model": model, "ok": ok, "outcome": "succeeded" if ok else "failed"}
 
 
 def gpu_fn_sequence(free_values):
@@ -69,6 +64,11 @@ def gpu_fn_sequence(free_values):
         return [{"index": 0, "name": "GPU", "total_mb": 24000,
                  "used_mb": 24000 - val, "free_mb": val}]
     return _fn
+
+
+def gpu_fn_const(free_mb):
+    """gpu_status_fn returning a single GPU with fixed free VRAM."""
+    return gpu_fn_sequence([free_mb])
 
 
 # ---- combined_status --------------------------------------------------------
@@ -124,7 +124,7 @@ def test_combined_status_no_gpu():
 def test_failed_model_read_is_unknown_not_empty_or_healthy():
     class Unavailable(FakeOllama):
         def observe_loaded(self):
-            return Observation(None, "ollama", error="offline")
+            return Observation.unavailable("ollama", "offline")
     status = core.combined_status(gpu_fn_const(6000), Unavailable())
     assert status["loaded"] is None
     assert status["pressure"]["state"] == "unknown"
@@ -133,15 +133,15 @@ def test_failed_model_read_is_unknown_not_empty_or_healthy():
 
 def test_unrelated_gpu_does_not_hide_selected_device_pressure():
     reading = Observation([{"index": 0, "free_mb": 128}, {"index": 1, "free_mb": 24000}],
-                          "gpu", scope="gpu:index=0")
+                          "gpu", scope=gpu_scope(0))
     status = core.combined_status(lambda: reading, FakeOllama())
     assert status["free_mb"] == 128
     assert status["pressure"]["state"] == "tight"
 
 
 def test_other_device_process_reading_cannot_invent_local_spill():
-    gpu = Observation([{"index": 0, "free_mb": 2048}], "gpu", scope="gpu:index=0")
-    processes = Observation([{"pid": 10, "non_local_mb": 8000}], "nvml", scope="gpu:index=1")
+    gpu = Observation([{"index": 0, "free_mb": 2048}], "gpu", scope=gpu_scope(0))
+    processes = Observation([{"pid": 10, "non_local_mb": 8000}], "nvml", scope=gpu_scope(1))
     status = core.combined_status(lambda: gpu, FakeOllama(), procinfo_fn=lambda: processes)
     assert status["other_processes"] is None
     assert status["pressure"]["non_local_mb"] is None
@@ -236,17 +236,6 @@ def test_attach_coordination_nameless_row_stays_unattributed():
     assert result[0]["claims"] == []
     assert result[0]["busy"] is None
     assert resolved == set()
-
-
-# ---- other_processes ------------------------------------------------------------
-
-def test_other_processes_excludes_known_ollama_pids():
-    procs = [
-        {"pid": 100, "size_mb": 500, "kind": "compute"},
-        {"pid": 200, "size_mb": 300, "kind": "graphics"},
-    ]
-    result = core.other_processes(procs, exclude_pids={100})
-    assert result == [{"pid": 200, "size_mb": 300, "kind": "graphics"}]
 
 
 # ---- pressure ---------------------------------------------------------------
@@ -532,7 +521,7 @@ def test_missing_residency_is_reported_before_missing_paging_coverage():
     whichever branch happens to run first."""
     class _Blind:
         def observe_loaded(self):
-            return Observation(None, "ollama:/api/ps", error="transport down")
+            return Observation.unavailable("ollama:/api/ps", "transport down")
 
     status = core.combined_status(
         lambda: GPUS_OK, _Blind(), procinfo_fn=lambda: [],
@@ -620,7 +609,7 @@ def test_sustained_paging_is_thrashing_even_without_other_coverage():
     downgrade it."""
     class _Blind:
         def observe_loaded(self):
-            return Observation(None, "ollama:/api/ps", error="transport down")
+            return Observation.unavailable("ollama:/api/ps", "transport down")
 
     status = core.combined_status(
         lambda: GPUS_OK, _Blind(), procinfo_fn=_blind_to_non_local(),
@@ -785,7 +774,7 @@ def test_combined_status_full_wiring():
     status = core.combined_status(
         gpu_fn_const(8000), FakeOllama(models),
         snapshot_fn=lambda correlate: snap,
-        nvml_processes_fn=lambda: [
+        procinfo_fn=lambda: [
             {"pid": 555, "size_mb": 4096, "kind": "compute"},
             {"pid": 999, "size_mb": 100, "kind": "graphics"},
         ],
@@ -837,7 +826,7 @@ def test_combined_status_flags_runners_the_configured_ollama_does_not_serve():
 def test_combined_status_leaves_unmonitored_runtimes_unknown_without_a_process_table():
     status = core.combined_status(
         gpu_fn_const(8000), FakeOllama([]),
-        procinfo_fn=lambda: Observation(None, "procs", error="unavailable"))
+        procinfo_fn=lambda: Observation.unavailable("procs", "unavailable"))
     assert status["unmonitored_runtimes"] is None
 
 
@@ -890,11 +879,8 @@ def test_combined_status_reads_paging_once_and_forwards_its_summary():
 def test_combined_status_has_no_spill_threshold_parameter():
     """The non-local threshold was retired with the verdict it gated."""
     assert not hasattr(core, "SPILL_THRESHOLD_MB")
-    try:
+    with pytest.raises(TypeError):
         core.combined_status(lambda: GPUS_OK, FakeOllama([]), spill_threshold_mb=128)
-    except TypeError:
-        return
-    raise AssertionError("spill_threshold_mb must no longer be accepted")
 
 
 def test_combined_status_reads_only_the_ledger_when_nothing_is_loaded():
@@ -945,7 +931,7 @@ def test_ensure_free_already_free_short_circuits():
         {"name": "m", "size_vram": gb_bytes(4), "expires_at": None},
     ])
     result = core.ensure_free(
-        4, gpu_fn_const(8192), ollama, sleep=lambda *_: None
+        4, gpu_fn_const(8192), ollama, sleep=lambda *_: None, evict_fn=ollama.evict
     )
     assert result["ok"] is True
     assert result["already_free"] is True
@@ -962,7 +948,7 @@ def test_ensure_free_unloads_largest_first_and_stops():
     ollama = FakeOllama(models)
     # free: 1000 (initial check) -> 11000 after first unload meets 8GB target.
     gpu_fn = gpu_fn_sequence([1000, 11000])
-    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None)
+    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None, evict_fn=ollama.evict)
 
     assert result["ok"] is True
     assert result["already_free"] is False
@@ -981,7 +967,7 @@ def test_ensure_free_unloads_multiple_until_target():
     ollama = FakeOllama(models)
     # 1000 initial, 5000 after first unload (still < 8GB), 9000 after second.
     gpu_fn = gpu_fn_sequence([1000, 5000, 9000])
-    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None)
+    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None, evict_fn=ollama.evict)
     assert result["ok"] is True
     assert ollama.unloaded == ["b", "a"]  # largest first
     assert result["free_mb"] == 9000
@@ -993,7 +979,7 @@ def test_ensure_free_cannot_reach_target():
     ]
     ollama = FakeOllama(models)
     gpu_fn = gpu_fn_sequence([1000, 3000])  # never reaches 8GB
-    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None)
+    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None, evict_fn=ollama.evict)
     assert result["ok"] is False
     assert ollama.unloaded == ["a"]
     assert result["free_mb"] == 3000
@@ -1004,7 +990,7 @@ def test_ensure_free_unknown_vram_is_not_ok():
         {"name": "a", "size_vram": gb_bytes(2), "expires_at": None},
     ])
     result = core.ensure_free(
-        8, gpu_fn_const(None), ollama, sleep=lambda *_: None
+        8, gpu_fn_const(None), ollama, sleep=lambda *_: None, evict_fn=ollama.evict
     )
     assert result["ok"] is False
     assert result["free_mb"] is None
@@ -1016,7 +1002,7 @@ def test_ensure_free_settle_calls_sleep():
     ollama = FakeOllama(models)
     gpu_fn = gpu_fn_sequence([1000, 11000])
     core.ensure_free(
-        8, gpu_fn, ollama, settle=0.5, sleep=lambda s: calls.append(s)
+        8, gpu_fn, ollama, settle=0.5, sleep=lambda s: calls.append(s), evict_fn=ollama.evict
     )
     assert calls == [0.5]
 
@@ -1251,79 +1237,33 @@ def test_reservations_never_protect_a_model():
     assert detail["claims"] == []
 
 
-# ---- ensure_free protection ---------------------------------------------------
+# ---- ensure_free refusals -----------------------------------------------------
 
-def test_ensure_free_skips_protected_model_and_reports_declined():
+def test_ensure_free_records_a_refused_eviction_as_declined_and_moves_on():
     models = [
         {"name": "protected", "size_vram": gb_bytes(10), "expires_at": None},
         {"name": "free-game", "size_vram": gb_bytes(6), "expires_at": None},
     ]
     ollama = FakeOllama(models)
-    gpu_fn = gpu_fn_sequence([1000, 7000])
 
-    result = core.ensure_free(
-        6, gpu_fn, ollama, sleep=lambda *_: None,
-        snapshot_fn=lambda: _snap(
-            all_claims=[{"model": "protected", "owner": "other"}]),
-    )
-    assert ollama.unloaded == ["free-game"]  # "protected" skipped despite being largest
+    def evict(name):
+        if name == "protected":
+            return {"model": name, "ok": False, "outcome": "refused", "reason": "model_claimed"}
+        return ollama.evict(name)
+
+    result = core.ensure_free(6, gpu_fn_sequence([1000, 7000]), ollama,
+                              sleep=lambda *_: None, evict_fn=evict)
+    assert ollama.unloaded == ["free-game"]  # "protected" refused despite being largest
     assert result["ok"] is True
-    assert len(result["declined"]) == 1
-    assert result["declined"][0]["name"] == "protected"
+    assert [d["name"] for d in result["declined"]] == ["protected"]
 
 
-def test_ensure_free_rechecks_claims_after_each_eviction():
-    claims = []
+def test_ensure_free_evicts_nothing_when_no_models_are_loaded():
+    def evict(name):
+        raise AssertionError("nothing is loaded, so nothing may be evicted")
 
-    class ClaimingOllama(FakeOllama):
-        def unload(self, name):
-            self.unloaded.append(name)
-            claims.append({"model": "b:latest", "owner": "new session"})
-            return True
-
-    ollama = ClaimingOllama([{"name": "a", "size_vram": gb_bytes(8)},
-                            {"name": "b", "size_vram": gb_bytes(4)}])
-    result = core.ensure_free(12, gpu_fn_sequence([1000, 9000]), ollama,
-                              snapshot_fn=lambda: _snap(all_claims=list(claims)))
-    assert ollama.unloaded == ["a"]
-    assert result["declined"][0]["name"] == "b"
-
-
-def test_ensure_free_force_bypasses_protection_without_snapshotting():
-    models = [{"name": "protected", "size_vram": gb_bytes(10), "expires_at": None}]
-    ollama = FakeOllama(models)
-    gpu_fn = gpu_fn_sequence([1000, 11000])
-
-    def snapshot_fn():
-        raise AssertionError("force=True must not pay for a snapshot")
-
-    result = core.ensure_free(
-        8, gpu_fn, ollama, sleep=lambda *_: None, force=True,
-        snapshot_fn=snapshot_fn,
-    )
-    assert ollama.unloaded == ["protected"]
-    assert result["declined"] == []
-
-
-def test_ensure_free_protection_noop_when_snapshot_not_provided():
-    """Existing callers that don't wire a snapshot see unchanged behavior."""
-    models = [{"name": "a", "size_vram": gb_bytes(10), "expires_at": None}]
-    ollama = FakeOllama(models)
-    gpu_fn = gpu_fn_sequence([1000, 11000])
-    result = core.ensure_free(8, gpu_fn, ollama, sleep=lambda *_: None)
-    assert ollama.unloaded == ["a"]
-    assert result["declined"] == []
-
-
-def test_ensure_free_skips_snapshot_when_no_models_to_evict():
-    """Target unreachable with zero loaded models: no snapshot is captured."""
-    def exploding_snapshot():
-        raise AssertionError("snapshot must not be captured for zero models")
-
-    result = core.ensure_free(
-        8, gpu_fn_const(1000), FakeOllama([]), sleep=lambda *_: None,
-        snapshot_fn=exploding_snapshot,
-    )
+    result = core.ensure_free(8, gpu_fn_const(1000), FakeOllama([]),
+                              sleep=lambda *_: None, evict_fn=evict)
     assert result["ok"] is False
     assert result["unloaded"] == []
 
@@ -1341,7 +1281,7 @@ def test_ensure_free_no_settle_sleep_when_unload_fails():
     gpu_fn = gpu_fn_sequence([1000, 1000])
     sleeps = []
     core.ensure_free(8, gpu_fn, ollama, settle=0.5,
-                     sleep=lambda s: sleeps.append(s))
+                     sleep=lambda s: sleeps.append(s), evict_fn=ollama.evict)
     assert ollama.unloaded == ["a"]   # attempt made
     assert sleeps == []               # but no pointless settle wait
 

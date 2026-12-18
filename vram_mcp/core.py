@@ -11,9 +11,11 @@ import math
 import time
 from typing import Callable, Optional
 
-from ._util import BYTES_PER_MB, bytes_to_mb as _shared_bytes_to_mb
+from ._util import bytes_to_mb
+from .claims import LEDGER_ERRORS
 from .models import canonical_model
 from .observations import Observation
+from .validation import is_count, is_finite_number, positive_gb
 
 _MB_PER_GB = 1024
 
@@ -40,12 +42,12 @@ def observe_loaded(ollama) -> Observation[list[dict]]:
     return Observation(ollama.ps(), "ollama:/api/ps")
 
 
-def _loaded_models(ollama=None, *, rows=None) -> list[dict]:
+def _loaded_models(rows) -> list[dict]:
     """Normalize model rows; absent memory readings remain unknown."""
     loaded = []
-    for m in (ollama.ps() if rows is None else rows):
-        size_mb = _shared_bytes_to_mb(m.get("size"))
-        vram_mb = _shared_bytes_to_mb(m.get("size_vram"))
+    for m in rows:
+        size_mb = bytes_to_mb(m.get("size"))
+        vram_mb = bytes_to_mb(m.get("size_vram"))
         context = m.get("context_length")
         loaded.append(
             {
@@ -146,20 +148,6 @@ def unmonitored_runtimes(others: list[dict]) -> list[dict]:
             and p["name"].lower().removesuffix(".exe") in _RUNTIME_NAMES]
 
 
-def other_processes(process_table: list[dict], exclude_pids: set) -> list[dict]:
-    """Every VRAM holder in ``process_table`` that isn't an already-listed
-    Ollama model.
-
-    Takes an already-materialized table rather than the reader function on
-    purpose: the caller samples the (expensive — ~1 s on Windows) source ONCE
-    and feeds the same rows to both this view and ``pressure``. When this
-    function called the reader itself, the filtered list was the only thing
-    anyone had, and the runner's spill silently vanished from the pressure
-    verdict.
-    """
-    return [p for p in process_table if p["pid"] not in exclude_pids]
-
-
 def runner_offloads(loaded: list[dict], snap: Snapshot) -> dict[int, int]:
     """Runner PID → the MB that model DELIBERATELY placed on the CPU backend.
 
@@ -176,8 +164,6 @@ def runner_offloads(loaded: list[dict], snap: Snapshot) -> dict[int, int]:
     """
     out: dict[int, int] = {}
     for m in loaded:
-        if not isinstance(m, dict):
-            continue
         pid = snap.pid_for(m.get("name"))
         if pid is None:
             continue
@@ -210,8 +196,6 @@ def pressure(gpus: list[dict], loaded: list[dict], process_table: list[dict],
     explained_mb = 0
     unexplained_mb = 0
     for p in process_table:
-        if not isinstance(p, dict):
-            continue
         non_local = p.get("non_local_mb") or 0
         if non_local <= 0:
             continue
@@ -231,7 +215,7 @@ def pressure(gpus: list[dict], loaded: list[dict], process_table: list[dict],
         non_local_mb = non_local_total_mb
     offloaded = [
         m["name"] for m in loaded
-        if isinstance(m, dict) and m.get("offloaded_to_cpu") and m.get("name")
+        if m.get("offloaded_to_cpu") and m.get("name")
     ]
 
     if paging is not None and paging.get("sustained"):
@@ -273,7 +257,7 @@ def pressure(gpus: list[dict], loaded: list[dict], process_table: list[dict],
 
 def combined_status(
     gpu_status_fn: Callable[[], list[dict]], ollama, *,
-    snapshot_fn=None, nvml_processes_fn=None, procinfo_fn=None, paging_fn=None,
+    snapshot_fn=None, procinfo_fn=None, paging_fn=None,
 ) -> dict:
     """Collect a scoped status view with explicit observation health.
 
@@ -292,7 +276,7 @@ def combined_status(
     # A status describes one device. Never borrow headroom from another GPU.
     gpus = gpus[:1]
     model_reading = observe_loaded(ollama)
-    loaded = _loaded_models(rows=model_reading.data) if model_reading.known else []
+    loaded = _loaded_models(model_reading.data) if model_reading.known else []
     observations = {"gpu": gpu_reading.metadata(), "ollama": model_reading.metadata()}
     resolved_pids: set = set()
     offloads: dict = {}
@@ -306,13 +290,13 @@ def combined_status(
         try:
             snap = snapshot_fn(correlate=bool(loaded))
             observations["coordination"] = Observation(True, coordination_source).metadata()
-        except (OSError, ValueError, TimeoutError) as exc:
+        except LEDGER_ERRORS as exc:
             observations["coordination"] = Observation(
                 None, coordination_source, error=str(exc)).metadata()
         if snap is not None:
             loaded, resolved_pids = attach_coordination(loaded, snap)
-        # The SAME snapshot answers both questions, so the pid map is walked
-        # once: which PIDs are runners, and how much offload each explains.
+            # The SAME snapshot answers both questions, so the pid map is walked
+            # once: which PIDs are runners, and how much offload each explains.
             offloads = runner_offloads(loaded, snap)
     result = {
         "gpus": gpus,
@@ -321,7 +305,7 @@ def combined_status(
         "observations": observations,
         "scope": gpu_reading.scope,
     }
-    source = procinfo_fn if procinfo_fn is not None else nvml_processes_fn
+    source = procinfo_fn
     # The source is sampled EXACTLY ONCE, and the same rows feed both
     # consumers, which need DIFFERENT views:
     #   * pressure  -> the FULL table plus the offload entitlements. The Ollama
@@ -339,13 +323,13 @@ def combined_status(
         if not isinstance(process_reading, Observation):
             process_reading = Observation(process_reading, "processes")
         if process_reading.scope and gpu_reading.scope and process_reading.scope != gpu_reading.scope:
-            process_reading = Observation(None, process_reading.source, error="GPU scope mismatch",
-                                          scope=process_reading.scope)
+            process_reading = Observation.unavailable(process_reading.source, "GPU scope mismatch",
+                                                      scope=process_reading.scope)
         observations["processes"] = process_reading.metadata()
         full_table = process_reading.data if process_reading.known else []
         gaps = process_reading.gaps or {}
         totals = process_reading.totals or {}
-        result["other_processes"] = (other_processes(full_table, resolved_pids)
+        result["other_processes"] = ([p for p in full_table if p["pid"] not in resolved_pids]
                                      if process_reading.known else None)
         result["unmonitored_runtimes"] = (unmonitored_runtimes(result["other_processes"])
                                           if process_reading.known else None)
@@ -355,7 +339,7 @@ def combined_status(
         pressure_models = [row for row in loaded if snap is not None
                            and snap.pid_for(row["name"]) in selected_pids]
     if paging_fn is None:
-        paging_reading = Observation(None, "paging", error=_NO_PAGING_READER)
+        paging_reading = Observation.unavailable("paging", _NO_PAGING_READER)
     else:
         paging_reading = paging_fn()
         observations["paging"] = paging_reading.metadata()
@@ -423,23 +407,19 @@ def reserved_mb(all_claims: list[dict]) -> int:
     reservation here is live. Malformed records are skipped rather than
     raising — one unusable record must not break a status call.
 
-    Non-positive sizes are skipped too, even though ``claims.reserve`` already
-    rejects them: the ledger is a plain JSON file anyone can hand-edit, and a
+    Sizes ``claims.reserve`` would refuse are skipped too, with the same
+    validator: the ledger is a plain JSON file anyone can hand-edit, and a
     negative ``gb`` would SUBTRACT from the total — letting one record cancel
-    another session's reservation. ``not (value > 0)`` also excludes NaN, which
-    would otherwise poison the sum.
+    another session's reservation — while NaN would poison the sum.
     """
     total = 0.0
     for record in all_claims:
         if not isinstance(record, dict) or record.get("kind") != "reservation":
             continue
         try:
-            value = float(record["gb"])
-        except (KeyError, TypeError, ValueError):
+            total += positive_gb(record["gb"])
+        except (KeyError, ValueError):
             continue
-        if not math.isfinite(value) or not value > 0:
-            continue
-        total += value
     return int(round(total * _MB_PER_GB))
 
 
@@ -476,22 +456,15 @@ def can_warm(model: str, *, free_mb, reserved_mb: int, model_size_mb,
     if free_mb is None:
         return False, {**base, "headroom_mb": None, "reason": "free_unknown"}
 
-    headroom = free_mb - reserved_mb
-    if strict:
-        headroom -= margin_mb
-        detail = {**base, "headroom_mb": headroom}
-        if model_size_mb is None:
-            return False, {**detail, "reason": "size_unknown"}
-        if model_size_mb > headroom:
-            return False, {**detail, "reason": "insufficient_headroom"}
-        return True, {**detail, "reason": "fits"}
+    headroom = free_mb - reserved_mb - (margin_mb if strict else 0)
     detail = {**base, "headroom_mb": headroom}
-    # Nothing reserved -> nobody to protect, so this predicate stays out of the
-    # way even when VRAM looks tight; making room is ensure_free's job.
-    if reserved_mb <= 0:
-        return True, {**detail, "reason": "no_reservations"}
-    if headroom <= 0:
-        return False, {**detail, "reason": "no_headroom"}
+    if not strict:
+        # Nothing reserved -> nobody to protect, so this predicate stays out of
+        # the way even when VRAM looks tight; making room is ensure_free's job.
+        if reserved_mb <= 0:
+            return True, {**detail, "reason": "no_reservations"}
+        if headroom <= 0:
+            return False, {**detail, "reason": "no_headroom"}
     if model_size_mb is None:
         return False, {**detail, "reason": "size_unknown"}
     if model_size_mb > headroom:
@@ -506,7 +479,7 @@ KV_BYTES_PER_ELEMENT = 2
 
 
 def _positive_int(value) -> Optional[int]:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    return value if is_count(value) and value > 0 else None
 
 
 def kv_cache_mb(model_info, num_ctx: int,
@@ -539,8 +512,7 @@ def kv_cache_mb(model_info, num_ctx: int,
     heads_kv = field("attention.head_count_kv")
     if isinstance(heads_kv, list):
         # One count per layer, or the uncovered layers would go uncounted.
-        if len(heads_kv) != blocks or not all(
-                isinstance(h, int) and not isinstance(h, bool) and h >= 0 for h in heads_kv):
+        if len(heads_kv) != blocks or not all(map(is_count, heads_kv)):
             return None, (f"{arch}.attention.head_count_kv is not one count per layer "
                           f"({blocks} layers)")
         layer_heads = sum(heads_kv)
@@ -559,7 +531,7 @@ def kv_cache_mb(model_info, num_ctx: int,
         key_dim = key_dim or embedding // head_count
         value_dim = value_dim or embedding // head_count
     total = num_ctx * parallel * layer_heads * (key_dim + value_dim) * KV_BYTES_PER_ELEMENT
-    return -(-total // BYTES_PER_MB), None
+    return bytes_to_mb(total, round_up=True), None
 
 
 def ensure_free(
@@ -569,16 +541,16 @@ def ensure_free(
     settle: float = 0.0,
     sleep: Callable[[float], None] = time.sleep,
     *,
-    snapshot_fn=None, force: bool = False, evict_fn=None,
+    evict_fn: Callable[[str], dict],
 ) -> dict:
     """Evict largest models until the selected GPU reaches the requested headroom.
 
-    Recheck protection for each candidate. Production callers supply evict_fn
-    to transact the decision and verify the result through the shared operation
-    protocol. HTTP runs outside the ledger lock. Stop on unknown capacity or an
-    uncertain mutation; a blind retry could interrupt another session's work.
+    ``evict_fn(name)`` makes and reports each eviction: it rechecks protection,
+    transacts the decision and verifies the result through the shared operation
+    protocol, outside the ledger lock. Stop on unknown capacity or an uncertain
+    mutation; a blind retry could interrupt another session's work.
     """
-    if isinstance(target_gb, bool) or not isinstance(target_gb, (int, float)) or not math.isfinite(target_gb) or target_gb <= 0:
+    if not is_finite_number(target_gb) or target_gb <= 0:
         raise ValueError("gb must be a positive finite number")
     if not math.isfinite(target_gb * _MB_PER_GB):
         raise ValueError("gb is too large to express as megabytes")
@@ -594,33 +566,27 @@ def ensure_free(
             rows = reading
         return rows[0].get("free_mb") if rows else None
 
-    free = current_free()
-    if free is not None and free >= target_mb:
-        return {
-            "ok": True,
-            "already_free": True,
-            "free_mb": free,
-            "unloaded": [],
-            "declined": [],
-            "target_mb": target_mb,
-            "outcome": "succeeded", "observations": observations,
-        }
+    def report(ok: bool, outcome: str, free_mb: Optional[int], **fields) -> dict:
+        return {"ok": ok, "outcome": outcome, "already_free": False, "free_mb": free_mb,
+                "unloaded": [], "declined": [], "target_mb": target_mb,
+                "observations": observations, **fields}
 
+    free = current_free()
     if free is None:
-        return {"ok": False, "outcome": "unknown", "already_free": False,
-                "free_mb": None, "unloaded": [], "declined": [], "target_mb": target_mb,
-                "observations": observations, "detail": "No GPU capacity reading; no models evicted"}
+        return report(False, "unknown", None,
+                      detail="No GPU capacity reading; no models evicted")
+    if free >= target_mb:
+        return report(True, "succeeded", free, already_free=True)
 
     reading = observe_loaded(ollama)
     observations["ollama"] = reading.metadata()
     if not reading.known:
-        return {"ok": False, "outcome": "unknown", "already_free": False,
-                "free_mb": free, "unloaded": [], "declined": [], "target_mb": target_mb,
-                "observations": observations, "detail": "Ollama residency unavailable; no models evicted"}
+        return report(False, "unknown", free,
+                      detail="Ollama residency unavailable; no models evicted")
 
     # Largest-first so we free the most VRAM with the fewest evictions.
     models = sorted(
-        _loaded_models(rows=reading.data),
+        _loaded_models(reading.data),
         key=lambda m: m["size_vram_mb"] or 0,
         reverse=True,
     )
@@ -632,16 +598,7 @@ def ensure_free(
         name = m["name"]
         if not name:
             continue
-        if snapshot_fn is not None and not force and evict_fn is None:
-            protected, detail = is_protected(name, snapshot_fn())
-            if protected:
-                declined.append({"name": name, **detail})
-                continue
-        if evict_fn is not None:
-            outcome = evict_fn(name)
-        else:
-            ok = ollama.unload(name)
-            outcome = {"model": name, "ok": ok, "outcome": "succeeded" if ok else "failed"}
+        outcome = evict_fn(name)
         attempts.append(outcome)
         if outcome["outcome"] == "refused":
             declined.append({"name": name, **outcome})
@@ -655,17 +612,9 @@ def ensure_free(
             break
 
     ok = free is not None and free >= target_mb
-    return {
-        "ok": ok,
-        "already_free": False,
-        "free_mb": free,
-        "unloaded": unloaded,
-        "declined": declined,
-        "target_mb": target_mb,
-        "outcome": ("succeeded" if ok else "unknown" if free is None or any(
-            a["outcome"] == "unknown" for a in attempts) else "refused" if declined else "failed"),
-        "attempts": attempts, "observations": observations,
-    }
+    outcome = ("succeeded" if ok else "unknown" if free is None or any(
+        a["outcome"] == "unknown" for a in attempts) else "refused" if declined else "failed")
+    return report(ok, outcome, free, unloaded=unloaded, declined=declined, attempts=attempts)
 
 
 def _expires_is_forever(expires_at) -> bool:
@@ -681,9 +630,7 @@ def _expires_is_forever(expires_at) -> bool:
     if text.startswith("0001-01-01"):
         return True
     year = text[:4]
-    if year.isdigit() and int(year) >= 9999:
-        return True
-    return False
+    return year.isdigit() and int(year) >= 9999
 
 
 def advise(gpu_status_fn: Callable[[], list[dict]], ollama) -> dict:

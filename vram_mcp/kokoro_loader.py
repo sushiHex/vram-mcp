@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import secrets
@@ -17,6 +16,8 @@ import threading
 from pathlib import Path
 
 from . import claims, core
+from .observations import gpu_scope
+from .validation import is_finite_number
 
 # Reviewed Hermes worker: parent HANDLE watchdog starts before any CUDA import.
 # Source authority: sushiHex/hermes-realtime, worker at a65f654db0770289e44332d7e399f388aa1b8340.
@@ -101,7 +102,7 @@ def read_profile(path):
             and type(p['gpu_uuid']) is str
             and re.fullmatch(r'GPU-[A-Za-z0-9-]{8,80}', p['gpu_uuid']), 'profile_device')
     gb = p['reserve_gb']
-    require(type(gb) in (int, float) and math.isfinite(gb) and 0 < gb <= 128,
+    require(is_finite_number(gb) and 0 < gb <= 128,
             'profile_capacity')
     require(type(p['headroom_mb']) is int and 1024 <= p['headroom_mb'] <= 131072,
             'profile_capacity')
@@ -191,7 +192,7 @@ class KokoroLoader:
                 except (ValueError, OSError):
                     raise Refusal('admission_unavailable') from None
                 operation = self._ledger('begin_operation', 'vram-mcp/kokoro', 'warm',
-                                         scope=f"gpu:index={p['gpu_index']}")
+                                         scope=gpu_scope(p['gpu_index']))
                 require(operation.get('ok') is True, 'admission_pending')
                 reading = self.gpu_reading()
                 require(reading.known and type(reading.data) is list and len(reading.data) == 1,
@@ -201,7 +202,7 @@ class KokoroLoader:
                         and gpu['index'] == p['gpu_index'] and gpu.get('uuid') == p['gpu_uuid'],
                         'device_mismatch')
                 free = gpu.get('free_mb')
-                require(type(free) in (int, float) and math.isfinite(free) and free >= 0,
+                require(is_finite_number(free) and free >= 0,
                         'gpu_unknown')
                 active = self._ledger('list_claims')
                 require(any(r.get('claim_id') == reservation for r in active),
@@ -302,18 +303,21 @@ class KokoroLoader:
                        state, 'cleanup_unproven' if state == 'cleanup_unknown' else None,
                        handle, record)
 
+    def _owned(self, owner, handle):
+        """``owner``'s record for ``handle``, or ``None``. Call under the lock."""
+        record = self._records.get(handle) if type(handle) is str else None
+        return record if record is not None and record['owner'] == owner else None
+
     def status(self, owner, handle):
         with self._lock:
-            record = self._records.get(handle) if type(handle) is str else None
-            if record is None or record['owner'] != owner:
+            if (record := self._owned(owner, handle)) is None:
                 return _result('refused', 'refused', 'operation_not_owned')
             self._refresh_locked((record,))
             return self._view(handle, record)
 
     def stop(self, owner, handle):
         with self._lock:
-            record = self._records.get(handle) if type(handle) is str else None
-            if record is None or record['owner'] != owner:
+            if (record := self._owned(owner, handle)) is None:
                 return _result('refused', 'refused', 'operation_not_owned')
             self._settle(record)
             return self._view(handle, record)

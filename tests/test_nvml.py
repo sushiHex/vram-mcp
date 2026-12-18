@@ -9,11 +9,6 @@ class FakeNVMLError(Exception):
     pass
 
 
-class _Mem:
-    def __init__(self, total, used, free, reserved):
-        self.total, self.used, self.free, self.reserved = total, used, free, reserved
-
-
 class _Proc:
     def __init__(self, pid, used_gpu_memory):
         self.pid = pid
@@ -32,23 +27,20 @@ class FakeNvml:
     NVMLError = FakeNVMLError
 
     def __init__(self, *, fail_init=False, fail_handle=False,
-                 memory=None, compute_procs=None, graphics_procs=None,
-                 util_samples=None, fail_memory=False, fail_compute=False,
+                 compute_procs=None, graphics_procs=None,
+                 util_samples=None, fail_compute=False,
                  fail_graphics=False, fail_utilization=False):
         self.fail_init = fail_init
         self.fail_handle = fail_handle
-        self._memory = memory
         self._compute = compute_procs or []
         self._graphics = graphics_procs or []
         self._util = util_samples or []
-        self.fail_memory = fail_memory
         self.fail_compute = fail_compute
         self.fail_graphics = fail_graphics
         self.fail_utilization = fail_utilization
         self.shutdown_called = False
         self.utilization_calls = 0
         self.utilization_timestamp = None
-        self.nvmlMemory_v2 = "v2-marker"
 
     def nvmlInit(self):
         if self.fail_init:
@@ -61,15 +53,6 @@ class FakeNvml:
         if self.fail_handle:
             raise FakeNVMLError("no such device")
         return f"handle-{index}"
-
-    def nvmlDeviceGetMemoryInfo(self, handle, version):
-        if self.fail_memory:
-            raise FakeNVMLError("memory unavailable")
-        assert version == self.nvmlMemory_v2
-        return self._memory
-
-    def nvmlDeviceGetUUID(self, handle):
-        return "GPU-fake-uuid"
 
     def nvmlDeviceGetPciInfo(self, handle):
         class _Pci:
@@ -120,64 +103,29 @@ class ExplodingNvml:
         raise AssertionError(f"NVML was touched: {name}")
 
 
-def test_nvml_memory_reports_v2_fields():
-    fake = FakeNvml(memory=_Mem(total=24 * 1024**3, used=10 * 1024**3,
-                                free=14 * 1024**3, reserved=250 * 1024**2))
-    result = nvml_mod.nvml_memory(nvml=fake)
-    assert result == {
-        "total_mb": 24576, "used_mb": 10240, "free_mb": 14336,
-        "reserved_mb": 250, "uuid": "GPU-fake-uuid",
-    }
-    assert fake.shutdown_called is True
-
-
-def test_nvml_memory_none_when_init_fails():
-    assert nvml_mod.nvml_memory(nvml=FakeNvml(fail_init=True)) is None
-
-
-def test_nvml_memory_none_when_handle_fails():
-    assert nvml_mod.nvml_memory(nvml=FakeNvml(fail_handle=True)) is None
-
-
-def test_nvml_memory_none_when_query_fails_but_still_shuts_down():
-    fake = FakeNvml(fail_memory=True)
-    assert nvml_mod.nvml_memory(nvml=fake) is None
-    assert fake.shutdown_called is True
-
-
-def test_nvml_processes_merges_compute_and_graphics_dedup():
+def test_observe_processes_merges_compute_and_graphics_dedup():
     # PID 200: compute entry has size None (WDDM), graphics entry has a real
     # size — the merge keeps kind "compute" but takes the first non-None size.
     fake = FakeNvml(
         compute_procs=[_Proc(100, 500 * 1024**2), _Proc(200, None)],
         graphics_procs=[_Proc(200, 300 * 1024**2), _Proc(300, 50 * 1024**2)],
     )
-    result = nvml_mod.nvml_processes(nvml=fake)
-    assert result == [
+    assert nvml_mod.observe_processes(nvml=fake).data == [
         {"pid": 100, "size_mb": 500, "kind": "compute"},
         {"pid": 200, "size_mb": 300, "kind": "compute"},
         {"pid": 300, "size_mb": 50, "kind": "graphics"},
     ]
 
 
-def test_nvml_processes_partial_failure_still_returns_other_list():
-    fake = FakeNvml(fail_compute=True, graphics_procs=[_Proc(300, 50 * 1024**2)])
-    result = nvml_mod.nvml_processes(nvml=fake)
-    assert result == [{"pid": 300, "size_mb": 50, "kind": "graphics"}]
-
-
 def test_observe_processes_reports_partial_query_coverage():
     fake = FakeNvml(fail_compute=True, graphics_procs=[_Proc(300, 50 * 1024**2)])
     result = nvml_mod.observe_processes(nvml=fake)
     assert result.known is True
+    assert result.data == [{"pid": 300, "size_mb": 50, "kind": "graphics"}]
     assert result.coverage == {
         "compute_processes": False,
         "graphics_processes": True,
     }
-
-
-def test_nvml_processes_empty_when_unavailable():
-    assert nvml_mod.nvml_processes(nvml=FakeNvml(fail_init=True)) == []
 
 
 def test_observe_processes_distinguishes_unavailable_from_empty():
@@ -199,31 +147,6 @@ def test_observe_processes_uses_selected_device_index():
     result = nvml_mod.observe_processes(1, nvml=fake)
     assert result.known is True
     assert result.scope == "gpu:index=1"
-
-
-def test_nvml_busy_true_when_sample_has_positive_sm_util():
-    fake = FakeNvml(util_samples=[_UtilSample(111, 0), _UtilSample(222, 40)])
-    assert nvml_mod.nvml_busy(222, nvml=fake) is True
-
-
-def test_nvml_busy_false_when_sample_present_but_zero():
-    fake = FakeNvml(util_samples=[_UtilSample(111, 0)])
-    assert nvml_mod.nvml_busy(111, nvml=fake) is False
-
-
-def test_nvml_busy_none_when_pid_not_in_samples():
-    fake = FakeNvml(util_samples=[_UtilSample(111, 40)])
-    assert nvml_mod.nvml_busy(999, nvml=fake) is None
-
-
-def test_nvml_busy_none_when_unavailable():
-    assert nvml_mod.nvml_busy(111, nvml=FakeNvml(fail_init=True)) is None
-
-
-def test_nvml_busy_true_when_any_sample_positive_not_just_first():
-    # Zero sample first, positive later: ALL samples are considered.
-    fake = FakeNvml(util_samples=[_UtilSample(111, 0), _UtilSample(111, 40)])
-    assert nvml_mod.nvml_busy(111, nvml=fake) is True
 
 
 def test_nvml_busy_map_mixed_verdicts_in_one_fetch():
@@ -277,16 +200,8 @@ def test_nvml_busy_map_all_none_when_nvml_import_is_unavailable(monkeypatch):
 def test_legacy_nvml_attribute_errors_degrade_to_defaults():
     # Old `pynvml` PyPI package lacks nvmlMemory_v2 / *_v3 symbols: every
     # public function must swallow the AttributeError and return its default.
-    assert nvml_mod.nvml_memory(nvml=LegacyNvml()) is None
-    assert nvml_mod.nvml_processes(nvml=LegacyNvml()) == []
-    assert nvml_mod.nvml_busy(111, nvml=LegacyNvml()) is None
+    assert nvml_mod.observe_processes(nvml=LegacyNvml()).known is False
     assert nvml_mod.nvml_busy_map([111, 222], nvml=LegacyNvml()) == {111: None, 222: None}
-
-
-def test_b2mb_non_convertible_returns_none():
-    assert nvml_mod._b2mb("garbage") is None
-    assert nvml_mod._b2mb(None) is None
-    assert nvml_mod._b2mb(300 * 1024**2) == 300
 
 
 def test_process_observation_names_its_device_in_either_binding_form():

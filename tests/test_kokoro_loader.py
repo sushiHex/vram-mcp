@@ -160,6 +160,14 @@ def test_natural_exit_code_survives_settlement_without_invented_category(rig, co
     assert refused['worker_exit_category'] is None
 
 
+def test_result_schema_names_exactly_the_worker_exit_categories():
+    from typing import get_args, get_type_hints
+    from vram_mcp.schemas import KokoroResult
+    literal, none = get_args(get_type_hints(KokoroResult)['worker_exit_category'])
+    assert none is type(None)
+    assert set(get_args(literal)) == set(kokoro_loader.WORKER_EXIT_CATEGORIES.values())
+
+
 @pytest.mark.parametrize(('code', 'category'), (
     (80, 'authentication_failed'), (81, 'parent_watchdog_failed'),
     (82, 'asset_attestation_failed'), (83, 'dependency_import_failed'),

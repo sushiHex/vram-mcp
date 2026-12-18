@@ -16,47 +16,23 @@ from typing import get_type_hints
 
 import pytest
 
+from _fakes import FakeResidencyBackend
 from vram_mcp import schemas, server
-from vram_mcp.observations import Observation
+from vram_mcp.observations import gpu_scope
 
 
 @pytest.fixture(autouse=True)
 def isolated_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(server._claims, "_DEFAULT_PATH", tmp_path / "claims.json")
     monkeypatch.setattr(server._audit, "log_action", lambda **kwargs: None)
-
-
-class _Backend:
-    """An Ollama stand-in whose residency calls report a chosen outcome."""
-
-    base_url = "http://ollama.test:11434"
-
-    def __init__(self, outcome="succeeded", loaded=(), loaded_known=True):
-        self.outcome = outcome
-        self.loaded = list(loaded)
-        self.loaded_known = loaded_known
-
-    def observe_loaded(self):
-        if not self.loaded_known:
-            return Observation(None, "ollama:/api/ps", error="transport down")
-        return Observation(self.loaded, "ollama:/api/ps")
-
-    def ps(self):
-        return self.loaded
-
-    def observe_tags(self):
-        return Observation({"big:32b": 20000}, "sizes")
-
-    def change_residency(self, model, _keep_alive, *, resident, **_request):
-        return {"ok": self.outcome == "succeeded", "outcome": self.outcome,
-                "model": model, "detail": f"stub {self.outcome}",
-                "resident": resident if self.outcome == "succeeded" else None}
+    monkeypatch.setattr(server, "_EVICTION_SETTLE_SECONDS", 0)
 
 
 def _use(monkeypatch, outcome="succeeded", free_mb=40000, loaded=(),
          loaded_known=True):
-    monkeypatch.setattr(server, "_ollama",
-                        _Backend(outcome, loaded, loaded_known))
+    monkeypatch.setattr(server, "_ollama", FakeResidencyBackend(
+        loaded, loaded_known=loaded_known, outcome=outcome,
+        sizes={"big:32b": 20000}))
     monkeypatch.setattr(server, "_gpu_reading", lambda: [{"free_mb": free_mb}])
 
 
@@ -70,7 +46,7 @@ def _break_finish(monkeypatch):
 def _pending_warm():
     """Leave a warm holding this GPU scope's admission capacity."""
     server._claims.begin_operation(
-        "other:7b", "warm", True, scope=f"gpu:index={server._GPU_INDEX}")
+        "other:7b", "warm", True, scope=gpu_scope(server._GPU_INDEX))
 
 
 def _release_operation_locks():

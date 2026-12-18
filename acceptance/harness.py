@@ -24,7 +24,6 @@ import math
 import os
 import platform
 import statistics
-import subprocess
 import sys
 import tempfile
 import time
@@ -40,13 +39,16 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from vram_mcp import __version__, claims, wddm
+from vram_mcp._util import bytes_to_mb, run_capture
 from vram_mcp.models import canonical_model
+from vram_mcp.observations import gpu_scope
 
 KEEP_ALIVE = "2m"       # an interrupted run's model still leaves VRAM on its own
 CLAIM_TTL_SECONDS = 5
 MIN_MODEL_MB = 64       # reservation rounding must never leave room for the model
-EXPECTED_TOOLS = {"advise", "claim", "ensure_free", "history", "list_claims", "list_loaded",
-                  "release", "renew", "reserve", "trend", "unload", "vram_status", "warm"}
+EXPECTED_TOOLS = {"advise", "claim", "ensure_free", "history", "kokoro_status", "list_claims",
+                  "list_loaded", "load_kokoro", "release", "renew", "reserve", "stop_kokoro",
+                  "trend", "unload", "vram_status", "warm"}
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -137,7 +139,7 @@ async def read_only(run: Run, tools: Tools, gpu: int) -> dict:
     obs = status["observations"]
     gpu_obs = obs["gpu"]
     run.check("The selected GPU is identified with provenance",
-              gpu_obs["status"] == "available" and gpu_obs["scope"] == f"gpu:index={gpu}"
+              gpu_obs["status"] == "available" and gpu_obs["scope"] == gpu_scope(gpu)
               and bool(status["gpus"]) and status["free_mb"] is not None,
               f"{gpu_obs['source']} at {gpu_obs['observed_at']}, scope {gpu_obs['scope']}, "
               f"free {status['free_mb']} MB")
@@ -178,21 +180,32 @@ async def read_only(run: Run, tools: Tools, gpu: int) -> dict:
 
 # ── mutation scenarios, in order: absent → resident → absent ────────────────
 
+def _verdict(tool: str, result: dict) -> str:
+    return f"{tool} -> {result['outcome']} ({result['reason']})"
+
+
+@asynccontextmanager
+async def holding(tools: Tools, **claim):
+    """A claim for the block, released after it if it was granted."""
+    held = await tools("claim", **claim)
+    try:
+        yield held
+    finally:
+        if held["ok"]:
+            await tools("release", claim_id=held["claim_id"])
+
+
 async def claims_protect_across_sessions(run: Run, a: Tools, b: Tools, model: str) -> None:
     alias = _alias(model)
-    held = await a("claim", model=alias, owner="acceptance-a", purpose="acceptance",
-                   ttl_seconds=300)
-    try:
+    async with holding(a, model=alias, owner="acceptance-a", purpose="acceptance",
+                       ttl_seconds=300) as held:
         run.check("A claim made under an alias names the canonical model",
                   held["ok"] and held["model"] == canonical_model(model),
                   f"claim({alias!r}) -> {held['model']!r}")
         refused = await b("unload", model=model, by="acceptance-b")
         run.check("Another session cannot evict a claimed model",
                   refused["outcome"] == "refused" and refused["reason"] == "model_claimed",
-                  f"unload -> {refused['outcome']} ({refused['reason']})")
-    finally:
-        if held["ok"]:
-            await a("release", claim_id=held["claim_id"])
+                  _verdict("unload", refused))
 
 
 async def pending_warm_protects(run: Run, a: Tools, b: Tools, model: str) -> None:
@@ -207,9 +220,9 @@ async def pending_warm_protects(run: Run, a: Tools, b: Tools, model: str) -> Non
                  "the warm completed before a second session could observe it")
     else:
         unload = await b("unload", model=model, by="acceptance-b")
-        claim = await b("claim", model=model, owner="acceptance-b", purpose="acceptance")
-        if claim["ok"]:     # a wrongly admitted claim must not leak into later scenarios
-            await b("release", claim_id=claim["claim_id"])
+        # Released at once: a wrongly admitted claim must not leak into later scenarios.
+        async with holding(b, model=model, owner="acceptance-b", purpose="acceptance") as claim:
+            pass
         run.check("A pending warm blocks other sessions",
                   unload["reason"] == "operation_pending" and not claim["ok"],
                   f"seen {seen['kind']} {seen['lifecycle']} (owner_live={seen['owner_live']}); "
@@ -218,7 +231,7 @@ async def pending_warm_protects(run: Run, a: Tools, b: Tools, model: str) -> Non
     resident = await b.resident()
     run.check("A confirmed warm agrees with Ollama residency",
               warmed["outcome"] == "succeeded" and canonical_model(model) in resident,
-              f"warm -> {warmed['outcome']} ({warmed['reason']}); resident: {sorted(resident)}")
+              f"{_verdict('warm', warmed)}; resident: {sorted(resident)}")
 
 
 @asynccontextmanager
@@ -245,7 +258,7 @@ async def refresh_is_admitted_under_reservation(run: Run, a: Tools, b: Tools,
         refreshed = await a("warm", model=model, keep_alive=KEEP_ALIVE, by="acceptance-a")
         run.check("A resident refresh is admitted under a full reservation",
                   refreshed["ok"] and refreshed["reason"] == "already_resident",
-                  f"{reserved}; warm -> {refreshed['outcome']} ({refreshed['reason']})")
+                  f"{reserved}; {_verdict('warm', refreshed)}")
 
 
 async def claims_outlive_their_client(run: Run, state: Path, ollama: str, gpu: int,
@@ -265,7 +278,7 @@ async def claims_outlive_their_client(run: Run, state: Path, ollama: str, gpu: i
               f"after {CLAIM_TTL_SECONDS}s: {len(remaining)} claim(s)")
     run.check("A confirmed unload agrees with Ollama residency",
               unloaded["outcome"] == "succeeded" and canonical_model(model) not in resident,
-              f"unload -> {unloaded['outcome']}; resident: {sorted(resident)}")
+              f"{_verdict('unload', unloaded)}; resident: {sorted(resident)}")
 
 
 async def reload_is_refused_under_reservation(run: Run, a: Tools, b: Tools, model: str,
@@ -274,7 +287,7 @@ async def reload_is_refused_under_reservation(run: Run, a: Tools, b: Tools, mode
         reload = await a("warm", model=model, keep_alive=KEEP_ALIVE, by="acceptance-a")
         run.check("A reload that would breach a reservation is refused",
                   reload["outcome"] == "refused" and reload["reason"] == "insufficient_headroom",
-                  f"{reserved}; warm -> {reload['outcome']} ({reload['reason']})")
+                  f"{reserved}; {_verdict('warm', reload)}")
 
 
 async def unreachable_ollama_stays_unknown(run: Run, state: Path, gpu: int, model: str) -> None:
@@ -287,14 +300,14 @@ async def unreachable_ollama_stays_unknown(run: Run, state: Path, gpu: int, mode
         warmed = await c("warm", model=model, keep_alive=KEEP_ALIVE, by="acceptance-c")
         run.check("No mutation is attempted without residency",
                   warmed["outcome"] == "refused" and warmed["reason"] == "observation_unavailable",
-                  f"warm -> {warmed['outcome']} ({warmed['reason']})")
+                  _verdict("warm", warmed))
 
 
 async def unload_test_model(run: Run, b: Tools, model: str) -> None:
     """The only cleanup: the test model, which was not resident at the start."""
     result = await b("unload", model=model, force=True, by="acceptance")
     run.check("The test model is unloaded afterwards", result["outcome"] == "succeeded",
-              f"unload -> {result['outcome']}")
+              _verdict("unload", result))
 
 
 # ── overcommit: VRAM pages, and pressure must say so ─────────────────────────
@@ -365,7 +378,7 @@ FULL_HEADROOM_MB = 256    # the first holder fills VRAM but fits: full, not pagi
 OVERCOMMIT_MB = 6144      # past free VRAM, by more than idle desktop memory WDDM can evict
 HOLD_SECONDS = 30
 PAGING_RATIO = 0.1        # a pass at a tenth of solo bandwidth went over PCIe
-PAGING_WINDOW_SECONDS = 10    # the server's paging window
+PAGING_WINDOW_SECONDS = wddm.PAGING_WINDOW_SECONDS
 
 
 def refuse_to_overcommit(status: dict) -> str | None:
@@ -390,6 +403,11 @@ def _non_local(status: dict, holders: list[Holder]) -> str:
     return ", ".join(f"{by_pid.get(holder.process.pid)} MB" for holder in holders)
 
 
+def _pressure_line(pressure: dict) -> str:
+    return (f"{pressure['state']}: {pressure['free_mb']} MB free, "
+            f"{pressure['non_local_mb']} MB non-local")
+
+
 async def overcommit_reads_as_thrashing(run: Run, tools: Tools) -> None:
     status = await tools("vram_status")
     refusal = refuse_to_overcommit(status)
@@ -407,8 +425,7 @@ async def overcommit_reads_as_thrashing(run: Run, tools: Tools) -> None:
         full = (await tools("vram_status"))["pressure"]
         run.check("Full VRAM that is not overcommitted is not thrashing",
                   full["state"] != "thrashing",
-                  f"{full['state']}: {full['free_mb']} MB free, {full['non_local_mb']} MB "
-                  "non-local")
+                  _pressure_line(full))
         solo = statistics.median(holders[0].rates()[1:] or [0.0])  # the first pass faults pages in
         holders.append(await Holder.start(bus_id, OVERCOMMIT_MB, HOLD_SECONDS))
         if why := await holders[1].allocated():
@@ -436,9 +453,8 @@ async def overcommit_reads_as_thrashing(run: Run, tools: Tools) -> None:
         f"for {slow_seconds:.1f} of the {PAGING_WINDOW_SECONDS} s before the reading, "
         f"a holder was in a pass under a tenth of its {solo:.0f} GB/s")
     pressure = during["pressure"]
-    evidence = (f"{pressure['state']}: paging {pressure['paging']}; {pressure['free_mb']} MB "
-                f"free, {pressure['non_local_mb']} MB non-local, the holders' share "
-                f"{_non_local(during, holders)}")
+    evidence = (f"{_pressure_line(pressure)}, the holders' share "
+                f"{_non_local(during, holders)}; paging {pressure['paging']}")
     if paging:
         run.check("Pressure reads thrashing while VRAM pages",
                   pressure["state"] == "thrashing", evidence)
@@ -451,62 +467,53 @@ async def overcommit_reads_as_thrashing(run: Run, tools: Tools) -> None:
             break
         await asyncio.sleep(2)
     run.check("Pressure reads ok once paging stops", after["state"] == "ok",
-              f"{after['state']}: {after['free_mb']} MB free, {after['non_local_mb']} MB "
-              "non-local")
+              _pressure_line(after))
 
 
 # ── preconditions, environment, report ───────────────────────────────────────
 
-def refuse_to_touch(args: argparse.Namespace, run: Run, status: dict) -> str | None:
-    """Why the mutation scenarios must not run, or None when they may."""
+def refuse_to_touch(args: argparse.Namespace, run: Run,
+                    status: dict) -> tuple[str | None, int | None]:
+    """Why the mutation scenarios must not run, or None and the test model's
+    installed size when they may."""
     if run.failed:
-        return "a read-only check failed"
+        return "a read-only check failed", None
     if urlparse(args.ollama).hostname not in LOOPBACK:
-        return "--ollama is not local, so its GPU cannot be the one measured here"
+        return "--ollama is not local, so its GPU cannot be the one measured here", None
     if status["loaded"] is None:
-        return "Ollama residency is unknown"
+        return "Ollama residency is unknown", None
     if status["loaded"]:
         return (f"Ollama is not idle ({len(status['loaded'])} model(s) resident); loading "
-                "the test model could make Ollama evict one")
+                "the test model could make Ollama evict one"), None
     target = canonical_model(args.model)
     size_mb = installed_size_mb(args.ollama, target)
     if size_mb is None:
-        return f"{target} is not installed"
+        return f"{target} is not installed", None
     if not MIN_MODEL_MB <= size_mb < status["free_mb"]:
         return (f"{target} is {size_mb} MB; the reservation scenarios need a model of at "
-                f"least {MIN_MODEL_MB} MB that fits in the {status['free_mb']} MB free")
-    live_claims, live_operations = live_coordination()
+                f"least {MIN_MODEL_MB} MB that fits in the {status['free_mb']} MB free"), None
+    # Read only. An expired operation can still have a live owner, and telling
+    # which would mean taking its lock, so every operation record counts.
+    live_claims, live_operations = claims.read_snapshot()
     if live_claims or live_operations:
         return (f"the live ledger holds {len(live_claims)} claim(s) or reservation(s) and "
                 f"{len(live_operations)} operation record(s); run when no session is "
-                "coordinating")
-    return None
-
-
-def live_coordination() -> tuple[list, list]:
-    """Active claims and every operation record in the live ledger, read only.
-
-    An expired operation can still have a live owner, and telling which would
-    mean taking its lock, so every record counts. ``list_coordination`` would
-    prune and save, so the records are read directly.
-    """
-    return claims.list_claims(), claims._load(claims._DEFAULT_PATH)["operations"]
+                "coordinating"), None
+    return None, size_mb
 
 
 def installed_size_mb(ollama: str, model: str) -> int | None:
+    # Not observe_tags: its mapping keeps the LAST of two tags that name one
+    # model, where the first match is the one Ollama lists for it.
     for row in requests.get(f"{ollama}/api/tags", timeout=10).json()["models"]:
         if canonical_model(row["name"]) == canonical_model(model):
-            return int(row["size"]) // 2**20
+            return bytes_to_mb(row["size"])
     return None
 
 
 def environment(ollama: str, gpu: int, status: dict) -> dict:
     def run_quietly(*cmd: str) -> str:
-        try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=15,
-                                  check=True).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            return "unavailable"
+        return (run_capture(list(cmd), 15) or "unavailable").strip()
 
     try:
         ollama_version = requests.get(f"{ollama}/api/version", timeout=10).json()["version"]
@@ -550,11 +557,13 @@ async def acceptance(run: Run, args: argparse.Namespace, tmp: Path) -> dict:
     async with session(state, args.ollama, args.gpu) as a:
         status = await read_only(run, a, args.gpu)
         env = environment(args.ollama, args.gpu, status)
-        refusal = refuse_to_touch(args, run, status) if args.model else "no --model given"
+        refusal, size_mb = (refuse_to_touch(args, run, status) if args.model
+                            else ("no --model given", None))
         if refusal:
             run.skip("Mutation scenarios", refusal)
         else:
-            await mutation(run, args, state, tmp, a)
+            # Half the model's size: a reload must be refused, whatever the model.
+            await mutation(run, args, state, tmp, a, headroom_mb=size_mb // 2)
         if not args.overcommit:
             run.skip("Overcommit scenarios", "no --overcommit given")
         elif run.failed:
@@ -565,9 +574,7 @@ async def acceptance(run: Run, args: argparse.Namespace, tmp: Path) -> dict:
 
 
 async def mutation(run: Run, args: argparse.Namespace, state: Path, tmp: Path,
-                   a: Tools) -> None:
-    # Half the model's size: a reload must be refused, whatever the model.
-    headroom_mb = installed_size_mb(args.ollama, args.model) // 2
+                   a: Tools, *, headroom_mb: int) -> None:
     async with session(state, args.ollama, args.gpu) as b:
         try:
             await claims_protect_across_sessions(run, a, b, args.model)

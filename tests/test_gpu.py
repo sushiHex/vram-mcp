@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -14,9 +15,18 @@ FAKE_CSV = (
 )
 
 
-def test_gpu_status_parses_csv():
-    gpus = gpu.gpu_status(runner=lambda cmd, timeout=5: FAKE_CSV)
-    assert gpus == [
+def _smi(text):
+    return lambda cmd, timeout=5: text
+
+
+def _raise(exc):
+    def run(cmd, timeout=5):
+        raise exc
+    return run
+
+
+def test_observe_gpu_parses_csv():
+    assert gpu.observe_gpu(0, runner=_smi(FAKE_CSV)).data == [
         {
             "index": 0,
             "uuid": "GPU-4090",
@@ -28,67 +38,47 @@ def test_gpu_status_parses_csv():
     ]
 
 
-def test_gpu_status_selects_requested_device_only():
-    assert gpu.gpu_status(
-        runner=lambda cmd, timeout=5: FAKE_CSV, device_index=1,
-    ) == [{
+def test_observe_gpu_selects_requested_device_only():
+    assert gpu.observe_gpu(1, runner=_smi(FAKE_CSV)).data == [{
         "index": 1, "uuid": "GPU-3060", "name": "NVIDIA GeForce RTX 3060",
         "total_mb": 12288, "used_mb": 2048, "free_mb": 10240,
     }]
 
 
 def test_device_one_free_memory_cannot_hide_device_zero_pressure():
-    observation = gpu.observe_gpu(0, runner=lambda cmd, timeout=5: FAKE_CSV)
+    observation = gpu.observe_gpu(0, runner=_smi(FAKE_CSV))
     assert observation.known is True
     assert observation.scope == "gpu:index=0"
     assert observation.data[0]["free_mb"] == 564
 
 
-def test_gpu_status_skips_blank_lines():
-    csv = "\n0, GPU-id, GPU0, 100, 40, 60\n\n"
-    gpus = gpu.gpu_status(runner=lambda cmd, timeout=5: csv)
-    assert len(gpus) == 1
-    assert gpus[0]["free_mb"] == 60
+def test_observe_gpu_skips_blank_lines():
+    data = gpu.observe_gpu(0, runner=_smi("\n0, GPU-id, GPU0, 100, 40, 60\n\n")).data
+    assert [row["free_mb"] for row in data] == [60]
 
 
-def test_gpu_status_file_not_found_returns_empty():
-    def boom(cmd, timeout=5):
-        raise FileNotFoundError("nvidia-smi not found")
-
-    assert gpu.gpu_status(runner=boom) == []
-
-
-def test_gpu_status_timeout_returns_empty():
-    def boom(cmd, timeout=5):
-        raise subprocess.TimeoutExpired(cmd, timeout)
-
-    assert gpu.gpu_status(runner=boom) == []
+@pytest.mark.parametrize("error", [
+    FileNotFoundError("nvidia-smi not found"),
+    subprocess.TimeoutExpired("nvidia-smi", 5),
+    subprocess.CalledProcessError(1, "nvidia-smi"),
+])
+def test_observe_gpu_reports_a_failed_nvidia_smi_as_unknown(error):
+    observation = gpu.observe_gpu(0, runner=_raise(error))
+    assert observation.known is False and observation.data is None
 
 
-def test_gpu_status_nonzero_exit_returns_empty():
-    def boom(cmd, timeout=5):
-        raise subprocess.CalledProcessError(1, cmd)
-
-    assert gpu.gpu_status(runner=boom) == []
-
-
-def test_gpu_status_parse_error_returns_empty():
-    # Non-integer memory field -> unparseable -> [].
-    csv = "0, GPU-id, GPU0, N/A, N/A, N/A\n"
-    assert gpu.gpu_status(runner=lambda cmd, timeout=5: csv) == []
-
-
-def test_gpu_status_wrong_column_count_returns_empty():
-    csv = "0, GPU0, 100, 40\n"  # only 4 columns
-    assert gpu.gpu_status(runner=lambda cmd, timeout=5: csv) == []
+@pytest.mark.parametrize("csv", [
+    "0, GPU-id, GPU0, N/A, N/A, N/A\n",  # non-integer memory fields
+    "0, GPU0, 100, 40\n",                # only 4 columns
+])
+def test_observe_gpu_reports_an_unparsable_row_as_unknown(csv):
+    observation = gpu.observe_gpu(0, runner=_smi(csv))
+    assert observation.known is False and observation.data is None
 
 
 def test_observe_gpu_distinguishes_failed_from_successful_empty():
-    def missing(cmd, timeout=5):
-        raise FileNotFoundError
-
-    failed = gpu.observe_gpu(runner=missing)
-    empty = gpu.observe_gpu(runner=lambda cmd, timeout=5: "")
+    failed = gpu.observe_gpu(runner=_raise(FileNotFoundError))
+    empty = gpu.observe_gpu(runner=_smi(""))
     assert failed.known is False
     assert failed.data is None
     assert failed.metadata()["status"] == "unavailable"
@@ -97,7 +87,7 @@ def test_observe_gpu_distinguishes_failed_from_successful_empty():
 
 
 def test_observe_gpu_reports_missing_selected_index():
-    result = gpu.observe_gpu(2, runner=lambda cmd, timeout=5: FAKE_CSV)
+    result = gpu.observe_gpu(2, runner=_smi(FAKE_CSV))
     assert result.known is False
     assert "index 2" in result.error
 
@@ -109,16 +99,6 @@ def _no_nvml(index, nvml=None):
 @pytest.fixture(autouse=True)
 def _no_read_in_flight(monkeypatch):
     monkeypatch.setattr(gpu, "_current", None)
-
-
-def test_gpu_status_default_runner_no_nvidia_smi(monkeypatch):
-    # Force NVML and the real _run to look missing.
-    def boom(cmd, timeout=5):
-        raise FileNotFoundError
-
-    monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
-    monkeypatch.setattr(gpu, "_run", boom)
-    assert gpu.gpu_status() == []
 
 
 class _FakeNvml:
@@ -188,7 +168,7 @@ def test_observe_gpu_reads_no_gpus_as_a_known_empty_list():
 
 def test_observe_gpu_falls_back_to_nvidia_smi_without_nvml(monkeypatch):
     monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
-    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: FAKE_CSV)
+    monkeypatch.setattr(gpu, "_run", _smi(FAKE_CSV))
     observation = gpu.observe_gpu(0)
     assert observation.known and observation.source == "nvidia-smi"
     assert observation.data[0]["uuid"] == "GPU-4090"
@@ -201,17 +181,14 @@ def test_a_legacy_pynvml_without_v2_memory_falls_back_to_nvidia_smi(monkeypatch)
                 raise AttributeError(name)
             return super().__getattribute__(name)
 
-    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: FAKE_CSV)
+    monkeypatch.setattr(gpu, "_run", _smi(FAKE_CSV))
     observation = gpu.observe_gpu(0, nvml=Legacy())
     assert observation.known and observation.source == "nvidia-smi"
 
 
 def test_observe_gpu_names_both_failures_without_their_paths(monkeypatch):
-    def missing(cmd, timeout=5):
-        raise FileNotFoundError
-
     monkeypatch.setattr(gpu, "_nvml_row", _no_nvml)
-    monkeypatch.setattr(gpu, "_run", missing)
+    monkeypatch.setattr(gpu, "_run", _raise(FileNotFoundError))
     observation = gpu.observe_gpu(0)
     assert observation.data is None and observation.source == "nvml+nvidia-smi"
     assert observation.error == "NVML: OSError; nvidia-smi not found"
@@ -222,17 +199,11 @@ def test_a_dependency_lookup_error_is_named_not_quoted(monkeypatch):
         def nvmlInit(self):
             raise KeyError("C:/private/model")
 
-    monkeypatch.setattr(gpu, "_run", lambda cmd, timeout=5: "")
+    monkeypatch.setattr(gpu, "_run", _smi(""))
     observation = gpu.observe_gpu(0, nvml=Broken())
     assert observation.source == "nvidia-smi" and observation.data == []
     monkeypatch.setattr(gpu, "_run", _raise(FileNotFoundError))
     assert gpu.observe_gpu(0, nvml=Broken()).error == "NVML: KeyError; nvidia-smi not found"
-
-
-def _raise(exc_type):
-    def run(cmd, timeout=5):
-        raise exc_type
-    return run
 
 
 def test_a_driver_timeout_from_nvml_is_not_retried_through_nvidia_smi(monkeypatch):
@@ -258,11 +229,9 @@ def _stuck_reader(monkeypatch):
         release.wait(5)
         return {"index": index}
 
-    def smi(cmd, timeout=5):
-        raise AssertionError("a stalled driver must not be retried through nvidia-smi")
-
     monkeypatch.setattr(gpu, "_nvml_row", stuck)
-    monkeypatch.setattr(gpu, "_run", smi)
+    monkeypatch.setattr(gpu, "_run", _raise(
+        AssertionError("a stalled driver must not be retried through nvidia-smi")))
     return release, calls
 
 
@@ -296,7 +265,6 @@ def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
 
 
 def test_nvidia_smi_gets_only_what_remains_of_the_deadline(monkeypatch):
-    import time
 
     class Slow(_FakeNvml):
         def nvmlInit(self):
@@ -318,7 +286,6 @@ def test_callers_sharing_a_reading_get_their_own_rows():
 
 
 def test_a_joining_caller_waits_only_until_the_shared_deadline(monkeypatch):
-    import time
 
     release, _ = _stuck_reader(monkeypatch)
     first = threading.Thread(target=lambda: gpu.observe_gpu(0, timeout=0.3))
@@ -329,18 +296,3 @@ def test_a_joining_caller_waits_only_until_the_shared_deadline(monkeypatch):
     assert joined.data is None and time.monotonic() - started < 0.5
     first.join(2)
     release.set()
-
-
-def test_max_free_mb():
-    assert gpu.max_free_mb([{"free_mb": 100}]) == 100
-
-
-def test_max_free_mb_rejects_cross_device_maximum():
-    import pytest
-
-    with pytest.raises(ValueError, match="selected GPU"):
-        gpu.max_free_mb([{"free_mb": 100}, {"free_mb": 500}])
-
-
-def test_max_free_mb_empty_is_none():
-    assert gpu.max_free_mb([]) is None

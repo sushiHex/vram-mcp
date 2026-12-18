@@ -21,7 +21,7 @@ import re
 import sys
 import threading
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Annotated, Any, Optional, get_args, get_origin, get_type_hints
 
 import anyio.to_thread
@@ -30,13 +30,14 @@ from pydantic import Field
 
 from . import __version__
 from . import claims as _claims
+from .claims import LEDGER_ERRORS
 from . import core
 from . import nvml as _nvml
-from ._util import iso
+from ._util import iso, utc_now
 from .gpu import observe_gpu
 from .models import canonical_model
-from .observations import Observation
-from .validation import nonblank_text
+from .observations import Observation, gpu_scope
+from .validation import is_count, is_finite_number, is_nonblank, nonblank_text
 from .ollama import OllamaClient
 from .ollama_correlate import runner_pid_map
 from .schemas import (
@@ -104,6 +105,8 @@ def _fit_margin_setting():
 
 _LOAD_TIMEOUT = _load_timeout_setting()
 _FIT_MARGIN_MB = _fit_margin_setting()
+# How long ensure_free lets the driver release an evicted model before rereading.
+_EVICTION_SETTLE_SECONDS = 0.5
 _ollama = OllamaClient(base_url=_OLLAMA_BASE_URL, residency_timeout=_LOAD_TIMEOUT)
 _kokoro_loader = None
 _kokoro_lock = threading.Lock()
@@ -210,7 +213,7 @@ def _run_detection(status: dict) -> None:
         pressure = status.get("pressure") or {}
         gpu = gpus[0]
         _audit.maybe_log_sample({
-            "scope": status.get("scope", f"gpu:index={_GPU_INDEX}"),
+            "scope": status.get("scope", gpu_scope(_GPU_INDEX)),
             "device_uuid": gpu.get("uuid"),
             "observed_at": readings.get("gpu", {}).get("observed_at"),
             "free_mb": pressure.get("free_mb"), "used_mb": gpu.get("used_mb"),
@@ -230,12 +233,8 @@ def _stable_claim_entries(records) -> list[dict] | None:
     """Normalize legacy claim records before exposing them through MCP."""
     if records is None:
         return None
-    entries = []
-    for record in records or []:
-        entry = _claims._claim_view(record) if isinstance(record, dict) else None
-        if entry is not None:
-            entries.append(entry)
-    return entries
+    views = (_claims.claim_view(r) for r in records if isinstance(r, dict))
+    return [view for view in views if view is not None]
 
 
 def _as_boundary(value) -> str | None:
@@ -246,7 +245,23 @@ def _as_boundary(value) -> str | None:
     and out of a caller's retry arithmetic, rather than letting it become a
     time that sorts strangely or crashes the comparison.
     """
-    return value if isinstance(value, str) and value.strip() else None
+    return value if is_nonblank(value) else None
+
+
+# A Go duration Ollama accepts ("5m", "1h30m", "0.5h"), or -1 for forever.
+_KEEP_ALIVE = re.compile(r"-1|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h))+")
+
+
+def _valid_keep_alive(value) -> bool:
+    """A keep-alive that keeps the model loaded: -1, or a non-zero duration.
+    Zero means evict, which is ``unload``'s job, not ``warm``'s."""
+    return (isinstance(value, str) and _KEEP_ALIVE.fullmatch(value) is not None
+            and any(c in "123456789" for c in value))
+
+
+def _latest_boundary(values) -> str | None:
+    """The latest valid retry boundary among ``values``, or ``None``."""
+    return max(filter(None, map(_as_boundary, values)), default=None)
 
 
 def _empty_for(annotation) -> Any:
@@ -260,6 +275,13 @@ def _empty_for(annotation) -> Any:
         return None
     return {bool: False, int: 0, float: 0.0, str: "",
             list: [], dict: {}}.get(get_origin(annotation) or annotation)
+
+
+@functools.cache
+def _schema_fields(schema: type) -> tuple:
+    """A result schema's ``(field, annotation)`` pairs. The schemas use string
+    annotations, so resolving them costs real time; they never change."""
+    return tuple(get_type_hints(schema).items())
 
 
 def _coordination_result(schema: type, result: dict | None = None, **overrides) -> dict:
@@ -298,7 +320,7 @@ def _coordination_result(schema: type, result: dict | None = None, **overrides) 
     for field in ("claims", "reservations"):
         if field in normalized:
             normalized[field] = _stable_claim_entries(normalized[field])
-    for field, annotation in get_type_hints(schema).items():
+    for field, annotation in _schema_fields(schema):
         if field not in normalized:
             normalized[field] = _empty_for(annotation)
     return normalized
@@ -329,7 +351,7 @@ def _active_claims() -> tuple[list, bool]:
     """Active records plus explicit health for admission and status."""
     try:
         return _claims.list_claims(), True
-    except (TimeoutError, OSError, ValueError):
+    except LEDGER_ERRORS:
         return [], False
 
 
@@ -370,11 +392,14 @@ def _cap_cmdlines(rows: list[dict] | None, chars: int | None) -> list[dict] | No
     return capped
 
 
+def _refused(summary: str, **fields) -> dict:
+    """A request refused before any work, in the shape every tool reports it."""
+    return {"ok": False, "outcome": "refused", "summary": summary, **fields}
+
+
 def _vram_status_impl(cmdline_chars: int | None = _CMDLINE_CHARS) -> dict:
-    if cmdline_chars is not None and (not isinstance(cmdline_chars, int)
-                                      or isinstance(cmdline_chars, bool) or cmdline_chars < 0):
-        return {"ok": False, "outcome": "refused",
-                "summary": "cmdline_chars must be a non-negative integer, or null for whole command lines"}
+    if cmdline_chars is not None and not is_count(cmdline_chars):
+        return _refused("cmdline_chars must be a non-negative integer, or null for whole command lines")
     status = _full_status()
     # Detection and audit labels read the whole command lines; only the
     # returned view is capped.
@@ -435,7 +460,7 @@ async def vram_status(
 
 def _list_loaded_impl() -> dict:
     status = core.combined_status(
-        lambda: Observation(None, "gpu", error="Not collected", scope=f"gpu:index={_GPU_INDEX}"),
+        lambda: Observation.unavailable("gpu", "Not collected", scope=gpu_scope(_GPU_INDEX)),
         _ollama, snapshot_fn=_snapshot,
     )
     _run_detection(status)
@@ -506,7 +531,7 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
         model = canonical_model(model)
         by = nonblank_text(by, "by")
         slot = _claims.begin_operation(
-            model, kind, force, scope=f"gpu:index={_GPU_INDEX}",
+            model, kind, force, scope=gpu_scope(_GPU_INDEX),
             lease_seconds=_lease_for(_LOAD_TIMEOUT if timeout is None else timeout))
         if not slot["ok"]:
             # Lift the blocking lease's boundary to the top level; the caller
@@ -514,38 +539,33 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
             blocking = slot.get("operations") or []
             return _action_result(
                 kind, model, by, force, slot,
-                pending_until=max(
-                    filter(None, (_as_boundary(op.get("pending_until"))
-                                  for op in blocking)),
-                    default=None),
+                pending_until=_latest_boundary(op.get("pending_until") for op in blocking),
             )
         operation_id = slot["operation_id"]
         result = {"ok": False, "outcome": "unknown", "detail": "Operation interrupted"}
-        result_reason: Optional[str] = None
         try:
             result = perform(model)
-            reason_value = result.get("reason")
-            result_reason = reason_value if isinstance(reason_value, str) else None
-        except (ValueError, OSError, TimeoutError) as exc:
+        except LEDGER_ERRORS as exc:
             result = {"ok": False, "outcome": "refused", "detail": str(exc)}
         finally:
+            reason = result.get("reason")
             try:
                 finished = _claims.finish_operation(
                     operation_id, uncertain=result["outcome"] == "unknown",
-                    reason=result_reason,
+                    reason=reason if isinstance(reason, str) else None,
                 )
                 slot["expires_at"] = finished.get("expires_at", slot["expires_at"])
-            except (ValueError, OSError, TimeoutError) as exc:
+            except LEDGER_ERRORS as exc:
                 result["coordination_warning"] = f"Operation slot cleanup failed: {exc}"
         if result["outcome"] == "unknown":
+            # _coordination_result makes the boundary the retry time too.
             result["pending_until"] = slot["expires_at"]
-            result["retry_after"] = slot["expires_at"]
         return _action_result(
             kind, model, by, force, result, operation_id=operation_id,
             pending_until=_as_boundary(result.get("pending_until")),
             retry_count=slot["retry_count"],
         )
-    except (ValueError, OSError, TimeoutError) as exc:
+    except LEDGER_ERRORS as exc:
         return _coordination_result(ResidencyResult, {
             "ok": False, "outcome": "refused", "reason": "coordination_error",
             "detail": str(exc), "summary": f"{kind.capitalize()} refused: {exc}",
@@ -578,10 +598,10 @@ def _ensure_free_impl(gb: float, force: bool, by: str) -> dict:
     try:
         nonblank_text(by, "by")
         result = core.ensure_free(
-            gb, _gpu_reading, _ollama, settle=0.5, force=force,
+            gb, _gpu_reading, _ollama, settle=_EVICTION_SETTLE_SECONDS,
             evict_fn=lambda name: _unload_impl(name, force, by, action="ensure_free"),
         )
-    except (ValueError, OSError, TimeoutError) as exc:
+    except LEDGER_ERRORS as exc:
         return _ensure_free_result({
             "ok": False, "outcome": "refused", "reason": "coordination_error",
             "detail": str(exc), "summary": f"Ensure free refused: {exc}",
@@ -623,8 +643,7 @@ def _ensure_free_result(result: dict) -> dict:
     ]
     normalized = _coordination_result(
         EnsureFreeResult, result,
-        pending_until=max(filter(None, (_as_boundary(attempt["pending_until"])
-                                        for attempt in attempts)), default=None),
+        pending_until=_latest_boundary(attempt["pending_until"] for attempt in attempts),
     )
     normalized["attempts"] = attempts
     return normalized
@@ -676,16 +695,15 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
                num_ctx: int | None = None, timeout_seconds: float | None = None,
                strict_fit: bool = False, num_parallel: int = 1) -> dict:
     # A zero duration is an eviction and must go through unload protection.
-    if not isinstance(keep_alive, str) or not re.fullmatch(r"(?:-1|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h))+)", keep_alive) or not any(c in "123456789" for c in keep_alive):
+    if not _valid_keep_alive(keep_alive):
         return _warm_refused(
             "invalid_keep_alive",
             "keep_alive must be a positive duration (e.g. 5m) or -1; use unload() to evict", model)
     if num_ctx is not None and (type(num_ctx) is not int or not 1 <= num_ctx <= _MAX_NUM_CTX):
         return _warm_refused(
             "invalid_num_ctx", f"num_ctx must be a whole number from 1 to {_MAX_NUM_CTX}", model)
-    if timeout_seconds is not None and (
-            isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
-            or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= _MAX_LOAD_TIMEOUT):
+    if timeout_seconds is not None and not (
+            is_finite_number(timeout_seconds) and 0 < timeout_seconds <= _MAX_LOAD_TIMEOUT):
         return _warm_refused(
             "invalid_timeout",
             f"timeout_seconds must be positive and at most {_MAX_LOAD_TIMEOUT}", model)
@@ -710,6 +728,10 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
             "is unknown", model)
     timeout = _LOAD_TIMEOUT if timeout_seconds is None else timeout_seconds
     margin = _FIT_MARGIN_MB
+    # Reported on refusal and on success alike, so the two cannot drift.
+    fit_inputs = {"num_ctx": num_ctx,
+                  "num_parallel": num_parallel if num_ctx is not None else None,
+                  "strict_fit": strict_fit, "fit_margin_mb": margin if strict_fit else None}
 
     def perform(name):
         admission = None
@@ -753,20 +775,13 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
             )
             if not allowed:
                 return {"ok": False, "outcome": "refused", "refused": True, **admission,
-                        "observations": observations, "num_ctx": num_ctx, "kv_cache_mb": kv_mb,
-                        "num_parallel": num_parallel if num_ctx is not None else None,
-                        "strict_fit": strict_fit, "fit_margin_mb": margin if strict_fit else None,
+                        "observations": observations, **fit_inputs, "kv_cache_mb": kv_mb,
                         "reservations": [r for r in active if r.get("kind") == "reservation"],
                         "detail": _admission_refusal_detail(admission, observations, size_gap,
                                                             strict_fit)}
         result = _ollama.change_residency(name, keep_alive, resident=True,
                                           num_ctx=num_ctx, timeout=timeout)
-        result["keep_alive"] = keep_alive
-        result["num_ctx"] = num_ctx
-        result["num_parallel"] = num_parallel if num_ctx is not None else None
-        result["kv_cache_mb"] = kv_mb
-        result["strict_fit"] = strict_fit
-        result["fit_margin_mb"] = margin if strict_fit else None
+        result.update(fit_inputs, keep_alive=keep_alive, kv_cache_mb=kv_mb)
         result["observations"] = {**observations, **result.get("observations", {})}
         if admission is not None:
             # The transport's reason (load_timeout, ...) describes the outcome;
@@ -828,43 +843,43 @@ async def warm(
 
 
 # ── claim tools ──────────────────────────────────────────────────────────────
-# The ledger can raise on genuinely-contended/odd filesystem states
-# (TimeoutError from a live lock held past the wait window; OSError if the
-# Windows sharing-violation retry in claims._save is exhausted). Those are
-# operational outcomes, not bugs — surface them as structured {ok: false}
-# responses instead of raw tracebacks.
 
-def _ledger_call(verb: str, fn, *args) -> dict:
+def _ledger_call(verb: str, fn, *args, **kwargs) -> dict:
     """Run a ledger write with the shared failure policy in one place.
 
     Returns ``{"result": <fn's return>}`` on success, or ``{"error": {ok:
-    false, summary}}`` on an OPERATIONAL failure (live-lock timeout,
-    exhausted Windows sharing-violation retries) so every claim tool
-    degrades identically instead of surfacing a raw traceback.
-
-    ValueError joins that list: the ledger rejects arguments it must not
-    persist (``reserve(gb=-8)``), and an MCP caller deserves the same readable
-    ``{ok: false, summary}`` for a bad argument as for a busy lock."""
+    false, summary}}`` on a ``LEDGER_ERRORS`` failure, so every claim tool
+    degrades identically instead of surfacing a raw traceback. A rejected
+    argument (``reserve(gb=-8)``) gets the same readable shape as a busy lock."""
     try:
-        return {"result": fn(*args)}
-    except (TimeoutError, OSError, ValueError) as e:
+        return {"result": fn(*args, **kwargs)}
+    except LEDGER_ERRORS as e:
         return {"error": {"ok": False, "summary": f"{verb} failed: {e}"}}
+
+
+def _ledger_refusal(error: dict, **fields) -> dict:
+    """A ledger fault, in the one shape every claim tool reports it."""
+    return {**error, "outcome": "refused", "model": None, "reason": "ledger_error",
+            "detail": error["summary"], **fields}
+
+
+def _settled(result: dict, refusal_reason: Optional[str], **fields) -> dict:
+    """A ledger answer, succeeded or refused by its own ``ok``."""
+    ok = result["ok"]
+    return {**result, "outcome": "succeeded" if ok else "refused", "model": None,
+            "reason": None if ok else refusal_reason, "detail": None, **fields}
 
 
 def _claim_impl(model: str, owner: str, purpose: str, ttl_seconds: int) -> dict:
     outcome = _ledger_call("Claim", _claims.claim, model, owner, purpose, ttl_seconds)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": None, "expires_at": None}
-    result = outcome["result"]
-    result = {**result, "ok": True, "outcome": "succeeded", "reason": None,
-              "detail": None}
-    model = result["model"]
+        return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None)
+    claimed = outcome["result"]
+    result = _settled({**claimed, "ok": True}, None, model=claimed["model"])
     result["summary"] = (
-        f"Claimed '{model}' for {owner} ({purpose}), expires {result['expires_at']}."
+        f"Claimed '{result['model']}' for {owner} ({purpose}), expires {result['expires_at']}."
     )
-    return {**result, "summary": result["summary"]}
+    return result
 
 
 @mcp.tool()
@@ -881,19 +896,10 @@ async def claim(model: str, owner: str, purpose: str, ttl_seconds: int = 3600) -
 
 def _reserve_impl(gb: float, owner: str, purpose: str, ttl_seconds: int,
                   pid: Optional[int]) -> dict:
-    # _ledger_call applies fn(*args) positionally, but reserve's `pid` is
-    # keyword-only — so hand it a zero-arg lambda instead of the bare function.
-    outcome = _ledger_call(
-        "Reserve",
-        lambda: _claims.reserve(gb, owner, purpose, ttl_seconds, pid=pid),
-    )
+    outcome = _ledger_call("Reserve", _claims.reserve, gb, owner, purpose, ttl_seconds, pid=pid)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": None, "expires_at": None, "gb": None}
-    result = outcome["result"]
-    result.update({"ok": True, "outcome": "succeeded", "model": None,
-                   "reason": None, "detail": None, "gb": gb})
+        return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None, gb=None)
+    result = _settled({**outcome["result"], "ok": True}, None, gb=gb)
     result["summary"] = (
         f"Reserved {gb} GB for {owner} ({purpose}), expires "
         f"{result['expires_at']}. Other sessions' warm() calls will be refused "
@@ -921,16 +927,10 @@ async def reserve(gb: float, owner: str, purpose: str, ttl_seconds: int = 3600,
 def _renew_impl(claim_id: str, ttl_seconds: Optional[int]) -> dict:
     outcome = _ledger_call("Renew", _claims.renew, claim_id, ttl_seconds)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": claim_id, "expires_at": None}
-    result = outcome["result"]
-    result.update({"claim_id": claim_id,
-                   "expires_at": result.get("expires_at"),
-                   "outcome": "succeeded" if result["ok"] else "refused",
-                   "model": None,
-                   "reason": None if result["ok"] else "claim_not_active",
-                   "detail": None})
+        return _ledger_refusal(outcome["error"], claim_id=claim_id, expires_at=None)
+    renewed = outcome["result"]
+    result = _settled(renewed, "claim_not_active", claim_id=claim_id,
+                      expires_at=renewed.get("expires_at"))
     result["summary"] = (
         f"Renewed, expires {result['expires_at']}." if result["ok"]
         else "No such claim (already expired or released?)."
@@ -947,15 +947,8 @@ async def renew(claim_id: str, ttl_seconds: Optional[int] = None) -> RenewResult
 def _release_impl(claim_id: str) -> dict:
     outcome = _ledger_call("Release", _claims.release, claim_id)
     if "error" in outcome:
-        return {**outcome["error"], "outcome": "refused", "model": None,
-                "reason": "ledger_error", "detail": outcome["error"]["summary"],
-                "claim_id": claim_id}
-    result = outcome["result"]
-    result.update({"claim_id": claim_id,
-                   "outcome": "succeeded" if result["ok"] else "refused",
-                   "model": None,
-                   "reason": None if result["ok"] else "claim_not_found",
-                   "detail": None})
+        return _ledger_refusal(outcome["error"], claim_id=claim_id)
+    result = _settled(outcome["result"], "claim_not_found", claim_id=claim_id)
     result["summary"] = "Released." if result["ok"] else "No such claim."
     return result
 
@@ -969,8 +962,7 @@ async def release(claim_id: str) -> ReleaseResult:
 def _list_claims_impl(model: Optional[str]) -> dict:
     outcome = _ledger_call("List claims", _claims.list_coordination, model)
     if "error" in outcome:
-        return {"ok": False, "outcome": "refused", "claims": [], "operations": [],
-                "summary": outcome["error"]["summary"]}
+        return _refused(outcome["error"]["summary"], claims=[], operations=[])
     state = outcome["result"]
     return {"ok": True, "outcome": "succeeded", **state,
             "summary": f"{len(state['claims'])} active claim(s), "
@@ -1005,13 +997,13 @@ async def advise() -> dict:
 
 def _history_impl(model, type_, limit, since) -> dict:
     try:
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 5000:
+        if not (is_count(limit) and 1 <= limit <= 5000):
             raise ValueError("limit must be between 1 and 5000")
         model = canonical_model(model) if model is not None else None
         events = _audit.read_events(model=model, type=type_, limit=limit,
                                     since=since, path=_audit.DEFAULT_EVENTS_PATH)
     except ValueError as exc:
-        return {"ok": False, "outcome": "refused", "summary": str(exc)}
+        return _refused(str(exc))
     return {"events": events, "summary": f"{len(events)} event(s)."}
 
 
@@ -1026,11 +1018,11 @@ async def history(model: str | None = None, type: str | None = None,
 
 
 def _trend_impl(hours: float) -> dict:
-    if not isinstance(hours, (int, float)) or not math.isfinite(hours) or not 0 < hours <= 876000:
-        return {"ok": False, "outcome": "refused", "summary": "hours must be positive, finite, and at most 876000"}
-    since = iso(datetime.now(timezone.utc) - timedelta(hours=hours))
-    rows = _audit.read_events(type="sample", limit=10_000, since=since, scope=f"gpu:index={_GPU_INDEX}")
-    rows.reverse()  # read_events is newest-first; the summarizer needs oldest-first
+    if not (is_finite_number(hours) and 0 < hours <= 876000):
+        return _refused("hours must be positive, finite, and at most 876000")
+    since = iso(utc_now() - timedelta(hours=hours))
+    rows = _audit.read_events(type="sample", limit=None, since=since,
+                              scope=gpu_scope(_GPU_INDEX), oldest_first=True)
     summary = _audit.summarize_samples(rows)
     if summary["count"] == 0:
         # Name every reason a window can be empty, not just the two knobs: a

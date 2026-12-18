@@ -14,9 +14,10 @@ import sys
 from typing import Optional
 
 from ._util import run_capture
-from .observations import Observation
+from .observations import Observation, gpu_scope
 from . import nvml as _nvml
 from . import winproc
+from .validation import is_count
 
 
 def windows_name_reader(pids) -> dict:
@@ -24,11 +25,10 @@ def windows_name_reader(pids) -> dict:
 
     Only PIDs Windows lists get an entry; one it denies keeps its name with
     ``cmdline`` None. Non-integers are DROPPED, not coerced: this module never
-    raises, so a caller's junk gets identity-less rows. ``bool`` is excluded
-    because ``isinstance(True, int)`` is True. ``{}`` where the APIs fail.
+    raises, so a caller's junk gets identity-less rows. ``{}`` where the APIs
+    fail.
     """
-    wanted = {p for p in pids
-              if isinstance(p, int) and not isinstance(p, bool) and p >= 0}
+    wanted = set(filter(is_count, pids))
     if not wanted:
         return {}
     try:
@@ -121,7 +121,7 @@ def observe_processes(
                        else posix_name_reader)
     nvml_observation = nvml_observer(index, nvml=nvml)
     source = "nvml+windows-process-identity" if platform == "win32" else "nvml+ps"
-    scope = f"gpu:index={index}"
+    scope = gpu_scope(index)
     device = nvml_observation.device
     coverage = {**(nvml_observation.coverage or {}), "non_local_memory": False}
     if not nvml_observation.known:

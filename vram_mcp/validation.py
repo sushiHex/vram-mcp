@@ -6,10 +6,26 @@ import math
 import sys
 
 
+def is_count(value) -> bool:
+    """A whole number >= 0. ``bool`` is excluded: ``isinstance(True, int)``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def is_finite_number(value) -> bool:
+    """A real int or float that is neither a bool, NaN nor infinite."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def is_nonblank(value) -> bool:
+    """A string with something besides whitespace in it."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def nonblank_text(value, name: str) -> str:
-    if not isinstance(value, str) or not (text := value.strip()):
+    if not is_nonblank(value):
         raise ValueError(f"{name} must be a non-blank string")
-    return text
+    return value.strip()
 
 
 def positive_gb(value) -> float:

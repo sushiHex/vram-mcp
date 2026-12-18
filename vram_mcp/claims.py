@@ -13,16 +13,17 @@ import hashlib
 import math
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
 from ._util import (
-    STATE_DIR, locked as _locked, iso as _iso, parse_iso as _parse_iso,
-    save_json_atomic, _try_lock, _unlock,
+    STATE_DIR, ensure_dir, locked as _locked, iso as _iso, parse_iso as _parse_iso,
+    save_json_atomic, utc_now as _default_now, _try_lock, _unlock,
 )
 from .models import canonical_model
-from .validation import nonblank_text, positive_gb, positive_ttl_seconds
+from .observations import gpu_scope
+from .validation import is_count, is_nonblank, nonblank_text, positive_gb, positive_ttl_seconds
 
 _DEFAULT_PATH = STATE_DIR / "claims.json"
 # Bumped only by a change older clients could not honour safely; they then
@@ -30,17 +31,18 @@ _DEFAULT_PATH = STATE_DIR / "claims.json"
 # is tolerated record by record (see _identifiable_operation).
 _PROTOCOL = 1
 _OPERATION_LEASE_SECONDS = 120
+# What a ledger call raises for an operational outcome rather than a bug: a
+# live lock held past the wait window (TimeoutError), an exhausted Windows
+# sharing-violation retry (OSError), or a corrupt ledger or an argument it
+# must not persist (ValueError). Callers degrade on these instead of raising.
+LEDGER_ERRORS = (TimeoutError, OSError, ValueError)
 # retry_count counts a run of abandoned attempts on one model; the run is
 # forgotten this long after its latest abandonment. A retention policy, not a
 # safety bound: the count is informational, and a later attempt starts afresh.
 _RETRY_MEMORY_SECONDS = 24 * 60 * 60
 _EVICTION_KINDS = {"unload", "ensure_free"}
-_DEFAULT_SCOPE = "gpu:index=0"
+_DEFAULT_SCOPE = gpu_scope(0)
 _OPERATION_LOCKS: dict[str, int] = {}
-
-
-def _default_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _expires_at(now: datetime, ttl_seconds: int) -> datetime:
@@ -91,12 +93,8 @@ def _identifiable_operation(record: object) -> bool:
     return True
 
 
-def _is_count(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
 def _count(value: object) -> int:
-    return value if _is_count(value) else 0
+    return value if is_count(value) else 0
 
 
 def _interpretable_operation(record: dict) -> bool:
@@ -111,7 +109,7 @@ def _interpretable_operation(record: dict) -> bool:
         return False
     if record.get("outcome") not in (None, *_OUTCOMES):
         return False
-    if not _is_count(record.get("retry_count", 0)):
+    if not is_count(record.get("retry_count", 0)):
         return False
     return all(isinstance(record.get(key), (str, type(None)))
                for key in ("pending_until", "reason", "retry_after"))
@@ -127,8 +125,6 @@ def _load(path: Path) -> dict:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {"claims": [], "operations": []}
-    except OSError:
-        raise
     try:
         data = json.loads(text)
     except ValueError as exc:
@@ -140,7 +136,7 @@ def _load(path: Path) -> dict:
     # Unmarked ledgers predate the marker, so they are protocol 1 for good —
     # never "whatever this version speaks", which would reinterpret old data.
     protocol = data.get("protocol", 1)
-    if isinstance(protocol, bool) or not isinstance(protocol, int) or protocol < 1:
+    if not is_count(protocol) or protocol < 1:
         raise ValueError(f"claim ledger has invalid protocol: {path}")
     if protocol > _PROTOCOL:
         raise ValueError(
@@ -174,7 +170,7 @@ def _operation_lock_path(path: Path, model: str) -> Path:
 
 def _try_operation_lock(path: Path, model: str) -> int | None:
     lock_path = _operation_lock_path(path, model)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(lock_path.parent)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     try:
         _try_lock(fd)
@@ -223,7 +219,7 @@ def _operation_view(path: Path, record: dict, now: datetime) -> dict:
     else:
         lifecycle = "in_flight"
     pending_until = record.get("pending_until")
-    if not isinstance(pending_until, str) or not pending_until.strip():
+    if not is_nonblank(pending_until):
         pending_until = record["expires_at"]
     outcome = "unknown" if lifecycle == "unknown" else None
     retry_count = _count(record.get("retry_count"))
@@ -262,9 +258,9 @@ def _retry_memory(raw: object, now: datetime) -> dict:
         return {}
     memory = {}
     for model, entry in raw.items():
-        if _is_count(entry):
+        if is_count(entry):
             entry = {"count": entry, "expires_at": _iso(_retry_expiry(now))}
-        if isinstance(entry, dict) and _is_count(entry.get("count")) and _is_active(entry, now):
+        if isinstance(entry, dict) and is_count(entry.get("count")) and _is_active(entry, now):
             memory[model] = entry
     return memory
 
@@ -330,14 +326,14 @@ def _canonical_record(record: dict) -> dict | None:
     return {**record, "model": model}
 
 
-def _claim_view(record: dict) -> dict | None:
+def claim_view(record: dict) -> dict | None:
     """Return a claim entry, preserving protection when fields are malformed."""
     canonical = _canonical_record(record)
     if canonical is None:
         return None
     kind = "reservation" if canonical.get("kind") == "reservation" else "model"
     claim_id = canonical.get("claim_id")
-    if not isinstance(claim_id, str) or not claim_id.strip():
+    if not is_nonblank(claim_id):
         claim_id = None
     model = canonical.get("model") if kind == "model" else None
     text_fields = {
@@ -370,18 +366,19 @@ def _claim_view(record: dict) -> dict | None:
     }
 
 
-def _active_model_claims(data: dict, model: str, now: datetime) -> list[dict]:
+def _active_claims(data: dict, now: datetime, model: Optional[str] = None) -> list[dict]:
+    """Canonical active claims, all of them or only ``model``'s."""
     result = []
     for record in data["claims"]:
         if not _is_active(record, now):
             continue
         canonical = _canonical_record(record)
-        if canonical is not None and canonical.get("model") == model:
+        if canonical is not None and (model is None or canonical.get("model") == model):
             result.append(canonical)
     return result
 
 
-def _pending_for(data: dict, model: str, now: datetime) -> list[dict]:
+def _pending_for(data: dict, model: str) -> list[dict]:
     result = []
     for record in data["operations"]:
         try:
@@ -403,6 +400,21 @@ def _has_pending_warm(data: dict) -> bool:
     return any(record.get("kind") == "warm" for record in data["operations"])
 
 
+def _new_record(kind: str, owner, purpose, ttl_seconds, now_fn, **fields) -> tuple[dict, datetime]:
+    """Validate the fields every ledger entry shares and build one entry,
+    with its creation time."""
+    owner = nonblank_text(owner, "owner")
+    purpose = nonblank_text(purpose, "purpose")
+    ttl_seconds = positive_ttl_seconds(ttl_seconds)
+    now = now_fn()
+    return {
+        "claim_id": uuid.uuid4().hex, "kind": kind, **fields,
+        "owner": owner, "purpose": purpose, "claimed_at": _iso(now),
+        "renewed_at": _iso(now), "ttl_seconds": ttl_seconds,
+        "expires_at": _iso(_expires_at(now, ttl_seconds)),
+    }, now
+
+
 def claim(
     model: str, owner: str, purpose: str, ttl_seconds: int = 3600, *,
     path: Optional[Path] = None, now_fn: Callable[[], datetime] = _default_now,
@@ -410,20 +422,10 @@ def claim(
     """Register a model claim unless an operation has already begun on it."""
     path = path or _DEFAULT_PATH
     model = canonical_model(model)
-    owner = nonblank_text(owner, "owner")
-    purpose = nonblank_text(purpose, "purpose")
-    ttl_seconds = positive_ttl_seconds(ttl_seconds)
-    now = now_fn()
-    expires_at = _expires_at(now, ttl_seconds)
-    record = {
-        "claim_id": uuid.uuid4().hex, "kind": "model", "model": model,
-        "owner": owner, "purpose": purpose, "claimed_at": _iso(now),
-        "renewed_at": _iso(now), "ttl_seconds": ttl_seconds,
-        "expires_at": _iso(expires_at),
-    }
+    record, now = _new_record("model", owner, purpose, ttl_seconds, now_fn, model=model)
     with _locked(path):
         data = _load_pruned(path, now)
-        refused = bool(_pending_for(data, model, now))
+        refused = bool(_pending_for(data, model))
         if not refused:
             data["claims"].append(record)
             _save(path, data)
@@ -443,17 +445,8 @@ def reserve(
     """Reserve finite positive VRAM capacity for a finite positive TTL."""
     path = path or _DEFAULT_PATH
     gb = positive_gb(gb)
-    owner = nonblank_text(owner, "owner")
-    purpose = nonblank_text(purpose, "purpose")
-    ttl_seconds = positive_ttl_seconds(ttl_seconds)
-    now = now_fn()
-    expires_at = _expires_at(now, ttl_seconds)
-    record = {
-        "claim_id": uuid.uuid4().hex, "kind": "reservation", "model": None,
-        "gb": gb, "pid": pid, "owner": owner, "purpose": purpose,
-        "claimed_at": _iso(now), "renewed_at": _iso(now),
-        "ttl_seconds": ttl_seconds, "expires_at": _iso(expires_at),
-    }
+    record, now = _new_record("reservation", owner, purpose, ttl_seconds, now_fn,
+                              model=None, gb=gb, pid=pid)
     with _locked(path):
         data = _load_pruned(path, now)
         refused = _has_pending_warm(data)
@@ -521,17 +514,19 @@ def list_claims(
     path = path or _DEFAULT_PATH
     target = canonical_model(model) if model is not None else None
     now = now_fn()
-    data = _load(path)
-    active = []
-    for record in data["claims"]:
-        if not _is_active(record, now):
-            continue
-        canonical = _canonical_record(record)
-        if canonical is None:
-            continue
-        if target is None or canonical.get("model") == target:
-            active.append(canonical)
-    return active
+    return _active_claims(_load(path), now, target)
+
+
+def read_snapshot(
+    *, path: Optional[Path] = None, now_fn: Callable[[], datetime] = _default_now,
+) -> tuple[list[dict], list[dict]]:
+    """Active claims and every operation record from one read, changing nothing.
+
+    Unlike ``list_coordination`` this neither prunes nor saves, so an expired
+    operation whose owner may still be live stays in the answer.
+    """
+    data = _load(path or _DEFAULT_PATH)
+    return _active_claims(data, now_fn()), data["operations"]
 
 
 def list_coordination(
@@ -551,18 +546,8 @@ def list_coordination(
     now = now_fn()
     with _locked(path):
         data = _load_pruned(path, now)
-        active_claims = []
-        for record in data["claims"]:
-            if not _is_active(record, now):
-                continue
-            canonical = _canonical_record(record)
-            if canonical is None:
-                continue
-            if target is not None and canonical.get("model") != target:
-                continue
-            view = _claim_view(canonical)
-            if view is not None:
-                active_claims.append(view)
+        active_claims = [view for view in map(claim_view, _active_claims(data, now, target))
+                         if view is not None]
         operations = []
         for record in data["operations"]:
             try:
@@ -590,7 +575,7 @@ def begin_operation(
     model = canonical_model(model)
     kind = nonblank_text(kind, "kind")
     scope = nonblank_text(scope, "scope")
-    if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds <= 0:
+    if not is_count(lease_seconds) or lease_seconds <= 0:
         raise ValueError("lease_seconds must be a positive whole number of seconds")
     now = now_fn()
     fd = None
@@ -598,7 +583,7 @@ def begin_operation(
         with _locked(path):
             data = _load_pruned(path, now)
             retry_count = data["operation_retry_counts"].get(model, {}).get("count", 0)
-            pending = _pending_for(data, model, now)
+            pending = _pending_for(data, model)
             if pending:
                 return {"ok": False, "outcome": "refused", "reason": "operation_pending",
                         "model": model, "operations": [_operation_view(path, r, now) for r in pending]}
@@ -608,11 +593,11 @@ def begin_operation(
                     return {"ok": False, "outcome": "refused", "reason": "capacity_pending",
                             "model": model, "scope": scope,
                             "operations": [_operation_view(path, r, now) for r in capacity_pending]}
-            active_claims = _active_model_claims(data, model, now)
+            active_claims = _active_claims(data, now, model)
             if kind in _EVICTION_KINDS and not force and active_claims:
                 return {"ok": False, "outcome": "refused", "reason": "model_claimed",
                         "model": model,
-                        "claims": [_claim_view(record) for record in active_claims]}
+                        "claims": [claim_view(record) for record in active_claims]}
             fd = _try_operation_lock(path, model)
             if fd is None:
                 return {"ok": False, "outcome": "refused", "reason": "operation_pending",
@@ -660,29 +645,26 @@ def finish_operation(
     try:
         with _locked(path):
             data = _load_pruned(path, now)
-            found = any(isinstance(r, dict) and r.get("operation_id") == operation_id
-                        for r in data["operations"])
+            matches = [r for r in data["operations"]
+                       if isinstance(r, dict) and r.get("operation_id") == operation_id]
+            found = bool(matches)
             if found:
-                for record in data["operations"]:
-                    if isinstance(record, dict) and record.get("operation_id") == operation_id:
-                        model = record.get("model")
-                        if isinstance(model, str):
-                            try:
-                                operation_model = canonical_model(model)
-                            except ValueError:
-                                operation_model = None
-                        break
+                model = matches[0].get("model")
+                if isinstance(model, str):
+                    try:
+                        operation_model = canonical_model(model)
+                    except ValueError:
+                        operation_model = None
             if found and uncertain:
                 expires_at = _iso(_expires_at(now, _OPERATION_LEASE_SECONDS))
-                for record in data["operations"]:
-                    if isinstance(record, dict) and record.get("operation_id") == operation_id:
-                        record["expires_at"] = expires_at
-                        record["pending_until"] = expires_at
-                        record["lifecycle"] = "unknown"
-                        record["outcome"] = "unknown"
-                        record["reason"] = reason or "outcome_unknown"
-                        record["retry_after"] = expires_at
-                        record["retry_count"] = _count(record.get("retry_count"))
+                for record in matches:
+                    record["expires_at"] = expires_at
+                    record["pending_until"] = expires_at
+                    record["lifecycle"] = "unknown"
+                    record["outcome"] = "unknown"
+                    record["reason"] = reason or "outcome_unknown"
+                    record["retry_after"] = expires_at
+                    record["retry_count"] = _count(record.get("retry_count"))
                 _save(path, data)
             elif found:
                 data["operations"] = [

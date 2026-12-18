@@ -1,20 +1,7 @@
 """Tests for vram_mcp.procinfo — pure, injected readers."""
+from _fakes import fake_winproc as _fake_winproc
 from vram_mcp import procinfo, wddm
-from vram_mcp.observations import Observation
-
-
-def _fake_winproc(monkeypatch, names, cmdlines=None):
-    """Stand in for the ctypes readers; a missing cmdline is a denied process."""
-    cmdlines = cmdlines or {}
-    calls = []
-
-    def command_line(pid):
-        calls.append(pid)
-        return cmdlines.get(pid)
-
-    monkeypatch.setattr(procinfo.winproc, "process_names", lambda: dict(names))
-    monkeypatch.setattr(procinfo.winproc, "command_line", command_line)
-    return calls
+from vram_mcp.observations import Observation, gpu_scope
 
 
 def test_windows_name_reader_returns_name_and_cmdline_for_requested_pids(monkeypatch):
@@ -110,11 +97,11 @@ def test_observe_processes_defaults_the_reader_to_the_platform(monkeypatch):
 
 def test_observe_processes_preserves_failed_vs_empty_and_scope():
     def failed(index, *, nvml=None):
-        return Observation(None, "nvml", error="driver unavailable",
-                           scope=f"gpu:index={index}")
+        return Observation.unavailable("nvml", "driver unavailable",
+                                       scope=gpu_scope(index))
 
     def empty(index, *, nvml=None):
-        return Observation([], "nvml", scope=f"gpu:index={index}")
+        return Observation([], "nvml", scope=gpu_scope(index))
 
     unavailable = procinfo.observe_processes(
         1, platform="linux", nvml_observer=failed,
@@ -135,7 +122,7 @@ def test_observe_processes_preserves_failed_vs_empty_and_scope():
 def test_observe_processes_propagates_nvml_query_coverage():
     def partial(index, *, nvml=None):
         return Observation(
-            [], "nvml", scope=f"gpu:index={index}",
+            [], "nvml", scope=gpu_scope(index),
             coverage={"compute_processes": True, "graphics_processes": False},
         )
 
@@ -174,7 +161,7 @@ def _usage(data, total=None):
 
 def _nvml_rows(*rows):
     return lambda index, *, nvml=None: Observation(
-        list(rows), "nvml", scope=f"gpu:index={index}")
+        list(rows), "nvml", scope=gpu_scope(index))
 
 
 def test_observe_processes_merges_non_local_into_nvml_rows():
@@ -240,7 +227,7 @@ def test_observe_processes_passes_nvml_device_to_reader_and_carries_it():
 
     def nvml(index, *, nvml=None):
         return Observation([{"pid": 100, "size_mb": 1, "kind": "compute"}],
-                           "nvml", scope=f"gpu:index={index}", device=bus_id)
+                           "nvml", scope=gpu_scope(index), device=bus_id)
 
     result = procinfo.observe_processes(
         platform="linux", nvml_observer=nvml,
@@ -256,8 +243,8 @@ def test_observe_processes_carries_device_when_nvml_unavailable():
     reader = _usage({100: 5})
 
     def failed(index, *, nvml=None):
-        return Observation(None, "nvml", error="process query failed",
-                           device=bus_id)
+        return Observation.unavailable("nvml", "process query failed",
+                                       device=bus_id)
 
     result = procinfo.observe_processes(
         platform="linux", nvml_observer=failed,
@@ -328,7 +315,7 @@ def test_observe_processes_measured_zero_total_is_carried():
 
 
 def test_observe_processes_unavailable_reader_gap_is_its_error():
-    reader = FakeNonLocal(Observation(None, "wddm", error="PDH query failed"))
+    reader = FakeNonLocal(Observation.unavailable("wddm", "PDH query failed"))
     result = procinfo.observe_processes(
         platform="linux",
         nvml_observer=_nvml_rows({"pid": 100, "size_mb": 1, "kind": "compute"}),
@@ -362,7 +349,7 @@ def test_observe_processes_does_not_call_reader_when_nvml_unavailable():
     reader = _usage({100: 5})
 
     def failed(index, *, nvml=None):
-        return Observation(None, "nvml", error="driver unavailable")
+        return Observation.unavailable("nvml", "driver unavailable")
 
     result = procinfo.observe_processes(
         platform="linux", nvml_observer=failed,

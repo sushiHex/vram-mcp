@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
 from typing import Optional
 
 import requests
 
-from ._util import bytes_to_mb, iso
+from ._util import bytes_to_mb, iso, utc_now
 from .observations import Observation
 from .models import canonical_model
+from .validation import is_count, is_nonblank
+
+_UNAVAILABLE = "Ollama unavailable or invalid response"
 
 
 def _offload(row: Optional[dict]) -> dict:
@@ -21,7 +23,7 @@ def _offload(row: Optional[dict]) -> dict:
     model reporting no size proves nothing about where it lives.
     """
     size, vram = (row or {}).get("size"), (row or {}).get("size_vram")
-    if not all(type(v) is int and v >= 0 for v in (size, vram)) or vram > size or size == 0:
+    if not all(map(is_count, (size, vram))) or vram > size or size == 0:
         return {"offloaded_mb": None, "partial_fit": None}
     return {"offloaded_mb": bytes_to_mb(size - vram), "partial_fit": vram < size}
 
@@ -30,9 +32,10 @@ class OllamaClient:
     """Thin client over the Ollama REST API used for VRAM management.
 
     Only the endpoints needed to see, size and evict resident models are
-    wired up: ``/api/ps`` (list loaded), ``/api/tags`` (on-disk sizes), and
-    ``/api/generate`` with a ``keep_alive`` of ``0`` (unload) or a duration
-    (warm/pin).
+    wired up: ``/api/ps`` (list loaded), ``/api/tags`` (on-disk sizes),
+    ``/api/show`` (architecture metadata), and ``/api/generate`` with a
+    ``keep_alive`` of ``0`` (unload) or a duration (warm/pin), each verified
+    through :meth:`change_residency`.
     """
 
     def __init__(
@@ -52,28 +55,30 @@ class OllamaClient:
         # keeps the short timeout: an unreachable Ollama should fail fast.
         self.residency_timeout = residency_timeout
 
-    def _post_generate(self, payload: dict, timeout=None):
-        read_timeout = self.residency_timeout if timeout is None else timeout
-        return self.session.post(self._url("/api/generate"), json=payload,
-                                 timeout=(self.timeout, read_timeout))
-
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"
 
-    def _get_json(self, path: str):
-        """GET ``path`` and return the decoded JSON, or ``None`` on ANY failure.
+    def _read_json(self, path: str, body: Optional[dict] = None):
+        """Read ``path`` (GET, or POST ``body``) and return the decoded JSON,
+        or ``None`` on ANY failure.
 
         One place for the read-side transport and failure policy, so every
-        GET endpoint degrades identically (connection refused, timeout, non-2xx
+        read endpoint degrades identically (connection refused, timeout, non-2xx
         and undecodable body all collapse to ``None``) instead of each method
         inventing its own idea of "Ollama is down".
         """
         try:
-            resp = self.session.get(self._url(path), timeout=self.timeout)
+            if body is None:
+                resp = self.session.get(self._url(path), timeout=self.timeout)
+            else:
+                resp = self.session.post(self._url(path), json=body, timeout=self.timeout)
             resp.raise_for_status()
             return resp.json()
         except (requests.RequestException, ValueError):
             return None
+
+    def _observed(self, path: str, data=None, error: Optional[str] = None) -> Observation:
+        return Observation(data, f"ollama:{path}", error=error, scope=self.base_url)
 
     def ps(self) -> list[dict]:
         """Return the list of currently loaded models (``/api/ps``).
@@ -81,44 +86,42 @@ class OllamaClient:
         Each model has at least ``name``, ``size`` (bytes), ``size_vram``
         (bytes) and ``expires_at``. Returns ``[]`` on any transport error.
         """
-        data = self._get_json("/api/ps")
-        if not isinstance(data, dict):
-            return []
-        models = data.get("models")
-        return models if isinstance(models, list) else []
+        models = self._models("/api/ps")
+        return models if models is not None else []
+
+    def _models(self, path: str) -> Optional[list]:
+        """The ``models`` list an endpoint returned, or ``None``."""
+        payload = self._read_json(path)
+        rows = payload.get("models") if isinstance(payload, dict) else None
+        return rows if isinstance(rows, list) else None
 
     def observe_loaded(self) -> Observation[list[dict]]:
-        payload = self._get_json("/api/ps")
-        rows = payload.get("models") if isinstance(payload, dict) else None
-        if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or not isinstance(row.get("name"), str)
-            or not row["name"].strip() for row in rows
+        rows = self._models("/api/ps")
+        if rows is None or any(
+            not isinstance(row, dict) or not is_nonblank(row.get("name")) for row in rows
         ):
-            return Observation(None, "ollama:/api/ps", error="Ollama unavailable or invalid response",
-                               scope=self.base_url)
+            return self._observed("/api/ps", error=_UNAVAILABLE)
         try:
             rows = [{**row, "name": canonical_model(row["name"])} for row in rows]
         except ValueError:
-            return Observation(None, "ollama:/api/ps", error="Invalid model name", scope=self.base_url)
-        return Observation(rows, "ollama:/api/ps", scope=self.base_url)
+            return self._observed("/api/ps", error="Invalid model name")
+        return self._observed("/api/ps", rows)
 
     def observe_tags(self) -> Observation[dict]:
-        payload = self._get_json("/api/tags")
-        rows = payload.get("models") if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            return Observation(None, "ollama:/api/tags", error="Ollama unavailable or invalid response",
-                               scope=self.base_url)
+        rows = self._models("/api/tags")
+        if rows is None:
+            return self._observed("/api/tags", error=_UNAVAILABLE)
         sizes = {}
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"].strip():
-                return Observation(None, "ollama:/api/tags", error="Invalid model entry", scope=self.base_url)
+            if not isinstance(row, dict) or not is_nonblank(row.get("name")):
+                return self._observed("/api/tags", error="Invalid model entry")
             size = bytes_to_mb(row.get("size"))
             if size is not None and size > 0:
                 try:
                     sizes[canonical_model(row["name"])] = size
                 except ValueError:
-                    return Observation(None, "ollama:/api/tags", error="Invalid model name", scope=self.base_url)
-        return Observation(sizes, "ollama:/api/tags", scope=self.base_url)
+                    return self._observed("/api/tags", error="Invalid model name")
+        return self._observed("/api/tags", sizes)
 
     def observe_show(self, model: str) -> Observation[dict]:
         """``model_info`` from ``/api/show``: the GGUF architecture metadata.
@@ -126,24 +129,16 @@ class OllamaClient:
         A read, so it keeps the short timeout. Any failure is unknown, never an
         empty mapping a caller could mistake for a model without metadata.
         """
-        model = canonical_model(model)
-        try:
-            resp = self.session.post(self._url("/api/show"), json={"model": model},
-                                     timeout=self.timeout)
-            resp.raise_for_status()
-            payload = resp.json()
-        except (requests.RequestException, ValueError):
-            payload = None
+        payload = self._read_json("/api/show", {"model": canonical_model(model)})
         info = payload.get("model_info") if isinstance(payload, dict) else None
         if not isinstance(info, dict):
-            return Observation(None, "ollama:/api/show", error="Ollama unavailable or invalid response",
-                               scope=self.base_url)
-        return Observation(info, "ollama:/api/show", scope=self.base_url)
+            return self._observed("/api/show", error=_UNAVAILABLE)
+        return self._observed("/api/show", info)
 
     def change_residency(self, model: str, keep_alive, *, resident: bool,
                          num_ctx: Optional[int] = None, timeout=None,
                          attempts: int = 3, sleep=time.sleep, clock=time.monotonic,
-                         wall=lambda: datetime.now(timezone.utc)) -> dict:
+                         wall=utc_now) -> dict:
         """Send once; reconcile with bounded reads, never blindly retry a POST.
 
         A timeout may have changed the server. For warm, residency alone cannot
@@ -166,7 +161,8 @@ class OllamaClient:
         started_at, started = iso(wall()), clock()
         response = exception = None
         try:
-            response = self._post_generate(payload, read_timeout)
+            response = self.session.post(self._url("/api/generate"), json=payload,
+                                         timeout=(self.timeout, read_timeout))
         except requests.RequestException as exc:
             exception = type(exc).__name__
         # The request alone: not parsing, not the reconciliation reads below.
@@ -208,7 +204,8 @@ class OllamaClient:
             # Only the final reading may describe residency and the offload.
             row = observed_resident = None
             if reading.known:
-                row = next((r for r in reading.data if canonical_model(r["name"]) == model), None)
+                # observe_loaded already canonicalised every name.
+                row = next((r for r in reading.data if r["name"] == model), None)
                 observed_resident = row is not None
                 if observed_resident == resident and (acknowledged or not resident):
                     return {"ok": True, "outcome": "succeeded", "model": model,
@@ -219,49 +216,3 @@ class OllamaClient:
                 "resident": observed_resident, **timing, **_offload(row),
                 "observations": {"ollama": reading.metadata()} if reading else {},
                 "detail": error or "Ollama acknowledged the request, but residency could not be verified"}
-
-    def tags(self) -> dict:
-        """``{model_name: size_mb}`` from ``/api/tags`` (on-disk sizes).
-
-        Disk size approximates VRAM need — close enough to decide whether a
-        warm plausibly fits, never precise enough to be authoritative. ``{}``
-        on any failure, so callers must treat a missing entry as "unknown"
-        rather than "zero".
-        """
-        payload = self._get_json("/api/tags")
-        if not isinstance(payload, dict):
-            return {}
-        sizes: dict = {}
-        for row in payload.get("models") or []:
-            if not isinstance(row, dict):
-                continue
-            name = row.get("name")
-            if not name:
-                continue
-            size_mb = bytes_to_mb(row.get("size"), default=None)
-            if size_mb is None:
-                continue
-            sizes[name] = size_mb
-        return sizes
-
-    def _generate(self, model: str, keep_alive) -> bool:
-        """POST an empty generate with a ``keep_alive`` to load/unload a model."""
-        payload = {
-            "model": model,
-            "prompt": "",
-            "keep_alive": keep_alive,
-            "stream": False,
-        }
-        try:
-            resp = self._post_generate(payload)
-        except requests.RequestException:
-            return False
-        return 200 <= resp.status_code < 300
-
-    def unload(self, model: str) -> bool:
-        """Evict ``model`` from VRAM now (``keep_alive=0``). True on 2xx."""
-        return self._generate(model, 0)
-
-    def warm(self, model: str, keep_alive: str = "5m") -> bool:
-        """Load/pin ``model`` for ``keep_alive`` (e.g. ``"5m"``). True on 2xx."""
-        return self._generate(model, keep_alive)

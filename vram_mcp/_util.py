@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 BYTES_PER_MB = 1024 * 1024
 
@@ -31,17 +31,19 @@ def resolve_state_dir(environ) -> Path:
 STATE_DIR = resolve_state_dir(os.environ)
 
 
-def bytes_to_mb(value, default=None) -> Optional[int]:
-    """Best-effort bytes → whole MB; ``default`` on missing/garbage input.
+def nvml_text(value):
+    """An NVML string field; older bindings return ``bytes``."""
+    return value.decode() if isinstance(value, bytes) else value
 
-    Callers pick the fallback that matches their contract: ``0`` where a
-    number is always expected (Ollama sizes), ``None`` where "unreported"
-    is meaningful (NVML per-process sizes on Windows/WDDM).
-    """
+
+def bytes_to_mb(value, *, round_up: bool = False) -> Optional[int]:
+    """Best-effort bytes → whole MB; ``None`` on missing/garbage input, which
+    callers report as "unreported" rather than as zero. ``round_up`` counts a
+    partial MB as a whole one, for amounts that must not be understated."""
     try:
-        return int(value) // BYTES_PER_MB
+        return -(-int(value) // BYTES_PER_MB) if round_up else int(value) // BYTES_PER_MB
     except (TypeError, ValueError, OverflowError):
-        return default
+        return None
 
 
 def run_capture(cmd: list[str], timeout: int) -> Optional[str]:
@@ -62,8 +64,8 @@ _REPLACE_ATTEMPTS = 10
 _REPLACE_RETRY_SLEEP = 0.02
 
 
-def iso(dt: datetime) -> str:
-    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+def iso(dt: datetime, timespec: str = "seconds") -> str:
+    return dt.isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def parse_iso(text: str) -> datetime:
@@ -74,7 +76,7 @@ def parse_iso(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def _now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
@@ -118,6 +120,14 @@ def _governs(fd: int, lock_path: Path) -> bool:
     return (held.st_ino, held.st_dev) == (named.st_ino, named.st_dev)
 
 
+def ensure_dir(directory: Path) -> None:
+    """Create ``directory`` if missing. Checks first: on Windows ``mkdir`` of
+    an existing directory costs ~0.6 ms, ~50x an ``is_dir``, and every ledger
+    and audit write passes through here."""
+    if not directory.is_dir():
+        directory.mkdir(parents=True, exist_ok=True)
+
+
 @contextmanager
 def locked(path: Path, timeout: float = 5.0, poll: float = 0.05):
     """Serialize access through an OS-backed sibling lock file.
@@ -145,7 +155,7 @@ def locked(path: Path, timeout: float = 5.0, poll: float = 0.05):
     fire; when one does, a foreign writer is a fact rather than an inference.
     """
     lock_path = path.with_suffix(path.suffix + ".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(path.parent)
     deadline = time.monotonic() + timeout
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     acquired = False
@@ -191,10 +201,7 @@ def _try_lock(fd: int) -> None:
     else:
         import fcntl
 
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _unlock(fd: int) -> None:
@@ -225,7 +232,6 @@ def load_json(path: Path, default_factory, is_valid):
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        doc = None
         _quarantine(path)
         return default_factory()
     if not is_valid(doc):
@@ -234,10 +240,9 @@ def load_json(path: Path, default_factory, is_valid):
     return doc
 
 
-def save_json_atomic(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+def _replace(tmp: Path, path: Path) -> None:
+    """``os.replace`` that rides out brief Windows sharing violations; on the
+    final failure it removes ``tmp`` and re-raises."""
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
             os.replace(tmp, path)
@@ -252,45 +257,64 @@ def save_json_atomic(path: Path, data) -> None:
             time.sleep(_REPLACE_RETRY_SLEEP)
 
 
-def read_jsonl(path: Path) -> list:
-    if not path.exists():
-        return []
-    out = []
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    for line in text.splitlines():
+def save_json_atomic(path: Path, data) -> None:
+    ensure_dir(path.parent)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _replace(tmp, path)
+
+
+def _parse_lines(lines) -> Iterator:
+    """Each line's JSON value, lazily; blank and unparsable lines are skipped."""
+    for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
-            out.append(json.loads(line))
+            yield json.loads(line)
         except ValueError:
             continue
-    return out
+
+
+def _read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+
+def read_jsonl(path: Path) -> list:
+    return list(_parse_lines(_read_lines(path)))
+
+
+def iter_jsonl_newest_first(path: Path) -> Iterator:
+    """A JSONL file's values from the last line back, parsed only as far as the
+    caller reads: a caller that wants the newest few rows of a capped log
+    skips decoding the thousands behind them, which is most of the cost."""
+    return _parse_lines(reversed(_read_lines(path)))
 
 
 def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
     """Append one JSON line; if the file then exceeds ``cap`` lines, rewrite it
-    to the last ``cap``. Bounded growth, no daemon."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    to the newest ``cap - cap // 10``. Bounded growth, no daemon.
+
+    Pruning below the cap leaves room for the next appends: a log held at
+    exactly ``cap`` would be parsed and rewritten whole on every append."""
+    ensure_dir(path.parent)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
-    rows = read_jsonl(path)
-    if len(rows) > cap:
-        kept = rows[-cap:]
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
-        for attempt in range(_REPLACE_ATTEMPTS):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == _REPLACE_ATTEMPTS - 1:
-                    try:
-                        os.remove(tmp)
-                    except OSError:
-                        pass
-                    return  # best-effort prune; a failed prune never breaks logging
-                time.sleep(_REPLACE_RETRY_SLEEP)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    # Counting newlines keeps the common append from parsing the whole log;
+    # only a prune, which drops unparsable lines as it goes, parses it.
+    if data.count(b"\n") <= cap:
+        return
+    kept = list(_parse_lines(data.decode("utf-8", errors="replace").splitlines()))[-(cap - cap // 10):]
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
+    try:
+        _replace(tmp, path)
+    except PermissionError:
+        pass  # best-effort prune; a failed prune never breaks logging

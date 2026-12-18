@@ -6,7 +6,7 @@ exercise integration seams without consulting Ollama, a GPU, or user state.
 
 from __future__ import annotations
 
-import json
+import functools
 import os
 import subprocess
 import sys
@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import requests
 
+from _fakes import FakeResidencyBackend, on_disk
 from vram_mcp import audit, claims, core, server
 from vram_mcp.observations import Observation
 from vram_mcp.ollama import OllamaClient
@@ -80,30 +81,11 @@ def isolated_runtime(monkeypatch, tmp_path):
     }
 
 
-class _ResidencyBackend:
-    base_url = "http://ollama.test:11434"
-
-    def __init__(self, rows=(), change=None):
-        self.rows = list(rows)
-        self.calls = []
-        self._change = change
-
-    def observe_loaded(self):
-        return Observation(list(self.rows), "ollama:/api/ps", scope=self.base_url)
-
-    def change_residency(self, model, keep_alive, *, resident, **_request):
-        self.calls.append((model, keep_alive, resident))
-        if self._change is not None:
-            return self._change(model, keep_alive, resident)
-        return {"ok": True, "outcome": "succeeded", "model": model,
-                "resident": resident, "detail": "fake residency verified"}
-
-
 def test_server_bare_unload_is_protected_by_latest_claim(
     isolated_runtime, monkeypatch,
 ):
     claims.claim("llama3.2:latest", "session-a", "generation")
-    backend = _ResidencyBackend()
+    backend = FakeResidencyBackend()
     monkeypatch.setattr(server, "_ollama", backend)
 
     result = server._unload_impl("llama3.2", False, "session-b")
@@ -118,7 +100,7 @@ def test_server_bare_unload_is_protected_by_latest_claim(
 def test_server_bare_unload_is_protected_by_latest_busy_mapping(
     isolated_runtime, monkeypatch,
 ):
-    backend = _ResidencyBackend()
+    backend = FakeResidencyBackend()
     monkeypatch.setattr(server, "_ollama", backend)
     monkeypatch.setattr(server, "runner_pid_map", lambda: {"llama3.2:latest": 314})
 
@@ -146,7 +128,7 @@ def test_claim_attempted_during_backend_unload_is_refused(
     operation_seen = []
 
     def during_unload(model, _keep_alive, _resident):
-        ledger = json.loads(isolated_runtime["claims"].read_text(encoding="utf-8"))
+        ledger = on_disk(isolated_runtime["claims"])
         operation_seen.extend(ledger["operations"])
         try:
             claims.claim(model, "other-session", "new generation")
@@ -155,7 +137,7 @@ def test_claim_attempted_during_backend_unload_is_refused(
         return {"ok": True, "outcome": "succeeded", "model": model,
                 "resident": False, "detail": "fake residency verified"}
 
-    backend = _ResidencyBackend(change=during_unload)
+    backend = FakeResidencyBackend(change=during_unload)
     monkeypatch.setattr(server, "_ollama", backend)
 
     result = server._unload_impl("qwen3", True, "evictor")
@@ -164,7 +146,7 @@ def test_claim_attempted_during_backend_unload_is_refused(
     assert operation_seen[0]["model"] == "qwen3:latest"
     assert claim_error == ["operation pending for qwen3:latest"]
     assert claims.list_claims() == []
-    assert json.loads(isolated_runtime["claims"].read_text(encoding="utf-8"))["operations"] == []
+    assert on_disk(isolated_runtime["claims"])["operations"] == []
 
 
 def test_ensure_free_observes_claim_added_during_first_candidate_unload(
@@ -180,13 +162,13 @@ def test_ensure_free_observes_claim_added_during_first_candidate_unload(
 
     def first_unload_claims_second(model, _keep_alive, _resident):
         assert model == "first:latest"
-        ledger = json.loads(isolated_runtime["claims"].read_text(encoding="utf-8"))
+        ledger = on_disk(isolated_runtime["claims"])
         operation_seen.extend(ledger["operations"])
         claims.claim("second:latest", "late-session", "generation")
         return {"ok": True, "outcome": "succeeded", "model": model,
                 "resident": False, "detail": "fake residency verified"}
 
-    backend = _ResidencyBackend(rows, first_unload_claims_second)
+    backend = FakeResidencyBackend(rows, change=first_unload_claims_second)
     monkeypatch.setattr(server, "_ollama", backend)
     monkeypatch.setattr(server, "runner_pid_map", lambda: {})
     monkeypatch.setattr(server._nvml, "nvml_busy_map", lambda *_args, **_kwargs: {})
@@ -227,13 +209,16 @@ def test_unknown_timeout_releases_owner_but_retains_lease_and_blocks_claim(
     client = OllamaClient(
         base_url="http://ollama.test:11434", session=_TimeoutSession(), timeout=0.01,
     )
+    # Skip the real pauses between the failing reconcile reads.
+    monkeypatch.setattr(client, "change_residency",
+                        functools.partial(client.change_residency, sleep=lambda _s: None))
     monkeypatch.setattr(server, "_ollama", client)
 
     result = server._unload_impl("timeout-model", True, "session-a")
 
     assert result["ok"] is False
     assert result["outcome"] == "unknown"
-    ledger = json.loads(isolated_runtime["claims"].read_text(encoding="utf-8"))
+    ledger = on_disk(isolated_runtime["claims"])
     assert len(ledger["operations"]) == 1
     operation = ledger["operations"][0]
     assert operation["model"] == "timeout-model:latest"
@@ -279,7 +264,7 @@ claims.finish_operation(operation["operation_id"], path=path)
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert ready.exists(), process.communicate(timeout=1)
-        record = json.loads(path.read_text(encoding="utf-8"))["operations"][0]
+        record = on_disk(path)["operations"][0]
         started_at = claims._parse_iso(record["started_at"])
         future = started_at + timedelta(seconds=claims._OPERATION_LEASE_SECONDS + 1)
         state = claims.list_coordination(path=path, now_fn=lambda: future)
