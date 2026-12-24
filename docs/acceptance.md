@@ -91,7 +91,7 @@ check failed. It can be combined with `--model`.
 | The ledger is read and reported, loaded models or not | `observations.coordination` is present, from `claims` alone when nothing is loaded. |
 | Process observations report their coverage | Compute, graphics and non-local coverage are explicit. |
 | Pressure states the evidence it rests on | The verdict names which evidence it had. |
-| Windows reads the selected adapter's non-local memory and paging, so pressure reaches a verdict | On Windows, `non_local_memory` and `paging` are covered and `pressure` is not `unknown`. Elsewhere, the scenario is "Uncovered paging says why": `gaps` names the reason. |
+| Windows reads the selected adapter's non-local memory and paging, so pressure reaches a verdict | On Windows, `non_local_memory` and `paging` are covered and `pressure` is not `unknown`. Elsewhere, the scenario is "Uncovered paging says why": the verdict's `detail` names the reason. |
 | A claim made under an alias names the canonical model | `registry.ollama.ai/library/PHI4-MINI` claims `phi4-mini:latest`. |
 | Another session cannot evict a claimed model | Two server processes share one ledger. |
 | A pending warm blocks other sessions | A second session sees the in-flight operation and is refused. |

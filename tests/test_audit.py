@@ -1,11 +1,12 @@
 """Tests for vram_mcp.audit — event log + diff detector, real tmp_path files."""
-import functools
 import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from _fakes import on_disk
 from vram_mcp import audit
+from vram_mcp._util import iso
 
 _T0 = datetime(2026, 7, 16, 18, 0, 0, tzinfo=timezone.utc)
 
@@ -106,24 +107,28 @@ def _holder(key, target, kind, size_mb=None):
     return {"key": key, "target": target, "kind": kind, "size_mb": size_mb}
 
 
-def _detector(tmp_path, clk=None):
+OLLAMA = "http://ollama"     # the scope of an Ollama reading and of actions on it
+
+
+def _detector(tmp_path):
     """detect_and_log bound to temp last_seen/events files and a clock."""
-    clk = clk or _clock()
+    clk = _clock()
     log = tmp_path / "events.jsonl"
-    detect = functools.partial(audit.detect_and_log, last_seen_path=tmp_path / "last_seen.json",
-                               log_path=log, now_fn=clk)
+
+    def detect(holders, *, kind="ollama", scope=OLLAMA, observed_at=None):
+        return audit.detect_and_log(
+            holders, kind=kind, scope=scope, observed_at=iso(observed_at or clk()),
+            last_seen_path=tmp_path / "last_seen.json", log_path=log, now_fn=clk)
     return detect, log, clk
 
 
-def test_meaningful_holders_all_models_plus_big_processes():
-    loaded = [{"name": "qwen3:8b"}]
+def test_holders_are_all_models_plus_big_processes():
+    [model] = audit.model_holders([{"name": "qwen3:8b", "size_vram_mb": 5000}])
+    assert model == _holder("ollama:qwen3:8b", "qwen3:8b", "ollama", 5000)
     procs = [{"pid": 100, "size_mb": 14492, "name": "python.exe", "cmdline": "python train.py", "kind": "compute"},
              {"pid": 200, "size_mb": 40, "name": "chrome.exe", "cmdline": "chrome", "kind": "graphics"}]
-    holders = audit.meaningful_holders(loaded, procs, threshold_mb=512)
-    keys = {h["key"] for h in holders}
-    assert "ollama:qwen3:8b" in keys
-    assert "process:100" in keys        # 14.5 GB -> meaningful
-    assert "process:200" not in keys    # 40 MB -> noise, filtered
+    # 14.5 GB is meaningful; 40 MB is noise.
+    assert [h["key"] for h in audit.process_holders(procs, threshold_mb=512)] == ["process:100"]
 
 
 @pytest.mark.parametrize("name, label", [("python.exe", "python.exe (pid 100)"),
@@ -132,7 +137,7 @@ def test_process_holder_label_never_carries_the_command_line(name, label):
     """The label is persisted and returned by history(); arguments can be secrets."""
     procs = [{"pid": 100, "size_mb": 14492, "name": name,
               "cmdline": "python serve.py --api-key=SECRET", "kind": "compute"}]
-    [holder] = audit.meaningful_holders([], procs, threshold_mb=512)
+    [holder] = audit.process_holders(procs, threshold_mb=512)
     assert holder["target"] == label
 
 
@@ -147,9 +152,9 @@ def test_detect_first_run_sets_baseline_no_events(tmp_path):
 def test_detect_disappearance_of_process_is_unattributed(tmp_path):
     detect, log, clk = _detector(tmp_path)
     p = [_holder("process:100", "python.exe train_lora_kg.py", "process", 14492)]
-    detect(p)   # baseline
+    detect(p, kind="process")   # baseline
     clk.tick(30)
-    emitted = detect([])  # gone
+    emitted = detect([], kind="process")  # gone
     assert len(emitted) == 1
     e = emitted[0]
     assert e["type"] == "disappeared" and e["kind"] == "process"
@@ -163,7 +168,7 @@ def test_detect_ollama_disappearance_attributed_to_recent_unload(tmp_path):
     detect(m)   # baseline
     clk.tick(2)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
-                     actor="retro-repo", now_fn=clk, path=log)             # our action
+                     actor="retro-repo", scope=OLLAMA, now_fn=clk, path=log)   # our action
     clk.tick(1)
     emitted = detect([])
     assert emitted[0]["cause"] == "self_action" and emitted[0]["actor"] == "retro-repo"
@@ -191,19 +196,20 @@ def test_detect_corrupt_baseline_treated_as_first_run_no_storm(tmp_path):
     detect, log, clk = _detector(tmp_path)
     ls.write_text("garbage {", encoding="utf-8")
     p = [_holder("process:100", "python train.py", "process", 14492)]
-    emitted = detect(p)
+    emitted = detect(p, kind="process")
     assert emitted == []                       # corrupt baseline -> fresh first run, no storm
     assert audit.read_events(path=log) == []
     clk.tick(30)
-    gone = detect([])
+    gone = detect([], kind="process")
     assert len(gone) == 1
     assert gone[0]["type"] == "disappeared" and gone[0]["cause"] == "unattributed"
 
 
-def test_detect_valid_empty_baseline_still_fires_appeared(tmp_path):
+def test_detect_baseline_without_initialized_kinds_still_fires_appeared(tmp_path):
     ls = tmp_path / "last_seen.json"
     detect, log, clk = _detector(tmp_path)
-    ls.write_text('{"holders": {}}', encoding="utf-8")
+    ls.write_text(json.dumps({"holders": {}, "scopes": {OLLAMA: {"holders": {}}}}),
+                  encoding="utf-8")
     m = [_holder("ollama:llama3.2", "llama3.2", "ollama")]
     emitted = detect(m)
     assert len(emitted) == 1
@@ -228,81 +234,71 @@ def test_unsuccessful_actions_never_claim_a_disappearance(tmp_path):
         detect(holder)
         clk.tick(2)
         audit.log_action(action="unload", target="llama3.2", kind="ollama",
-                         outcome=outcome, now_fn=clk, path=log)
+                         outcome=outcome, scope=OLLAMA, now_fn=clk, path=log)
         clk.tick(1)
-        [event] = detect([], observed_kinds={"ollama"})
+        [event] = detect([])
         assert event["cause"] == "external"
 
 
-def test_unavailable_and_partial_reads_preserve_last_good_baseline(tmp_path):
+def test_one_kinds_reading_leaves_the_other_kinds_baseline(tmp_path):
     detect, log, clk = _detector(tmp_path)
-    holders = [
-        _holder("ollama:qwen3:8b", "qwen3:8b", "ollama"),
-        _holder("process:100", "python train.py", "process", 12000),
-    ]
-    detect(holders)
+    process = [_holder("process:100", "python train.py", "process", 12000)]
+    detect([_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")])
+    detect(process, kind="process")
 
     clk.tick(10)
-    assert detect(None, observed_kinds={"ollama"}) == []
-    # Ollama succeeded with an empty result; process telemetry was unavailable.
-    [ollama_gone] = detect([], observed_kinds={"ollama"})
+    [ollama_gone] = detect([])
     assert ollama_gone["kind"] == "ollama"
 
     clk.tick(10)
-    assert detect([holders[1]], observed_kinds={"process"}) == []
-    [process_gone] = detect([], observed_kinds={"process"})
+    assert detect(process, kind="process") == []
+    [process_gone] = detect([], kind="process")
     assert process_gone["kind"] == "process"
 
 
 def test_stale_source_timestamp_cannot_regress_baseline(tmp_path):
-    ls, log = tmp_path / "last_seen.json", tmp_path / "events.jsonl"
-    old = [_holder("ollama:old", "old", "ollama")]
+    detect, log, clk = _detector(tmp_path)
     new = [_holder("ollama:new", "new", "ollama")]
-    audit.detect_and_log(
-        old, last_seen_path=ls, log_path=log, now_fn=lambda: _T0,
-        observed_at=_T0, observed_kinds={"ollama"}, scope="ollama:local",
-    )
-    t20 = _T0 + timedelta(seconds=20)
-    audit.detect_and_log(
-        new, last_seen_path=ls, log_path=log, now_fn=lambda: t20,
-        observed_at=t20, observed_kinds={"ollama"}, scope="ollama:local",
-    )
+    detect([_holder("ollama:old", "old", "ollama")])
+    clk.tick(20)
+    detect(new)
+    assert detect([], observed_at=_T0 + timedelta(seconds=10)) == []
+    clk.tick(10)
+    assert detect(new) == []
 
-    stale = audit.detect_and_log(
-        [], last_seen_path=ls, log_path=log, now_fn=lambda: t20,
-        observed_at=_T0 + timedelta(seconds=10), observed_kinds={"ollama"},
-        scope="ollama:local",
-    )
-    assert stale == []
-    assert audit.detect_and_log(
-        new, last_seen_path=ls, log_path=log,
-        now_fn=lambda: _T0 + timedelta(seconds=30),
-        observed_at=_T0 + timedelta(seconds=30), observed_kinds={"ollama"},
-        scope="ollama:local",
-    ) == []
+
+def test_a_baseline_time_without_a_zone_is_utc(tmp_path):
+    detect, log, clk = _detector(tmp_path)
+    detect([_holder("ollama:m", "m", "ollama")])
+    path = tmp_path / "last_seen.json"
+    path.write_text(path.read_text(encoding="utf-8").replace("+00:00", "").replace(
+        "Z\"", "\""), encoding="utf-8")
+    before = on_disk(path)
+    assert detect([], observed_at=_T0 - timedelta(seconds=10)) == []
+    assert on_disk(path) == before
 
 
 def test_scoped_baselines_do_not_cross_contaminate(tmp_path):
     detect, log, clk = _detector(tmp_path)
     holder = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    detect(holder, observed_kinds={"ollama"}, scope="ollama:a")
-    detect([], observed_kinds={"ollama"}, scope="ollama:b")
+    detect(holder, scope="ollama:a")
+    detect([], scope="ollama:b")
     clk.tick(20)
-    [gone] = detect([], observed_kinds={"ollama"}, scope="ollama:a")
+    [gone] = detect([], scope="ollama:a")
     assert gone["scope"] == "ollama:a"
-    assert detect([], observed_kinds={"ollama"}, scope="ollama:b") == []
+    assert detect([], scope="ollama:b") == []
 
 
 def test_action_from_another_scope_cannot_claim_disappearance(tmp_path):
     detect, log, clk = _detector(tmp_path)
     holder = [_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")]
-    detect(holder, observed_kinds={"ollama"}, scope="http://ollama-a")
+    detect(holder, scope="http://ollama-a")
     clk.tick(2)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
                      outcome="succeeded", scope="http://ollama-b",
                      now_fn=clk, path=log)
     clk.tick(1)
-    [event] = detect([], observed_kinds={"ollama"}, scope="http://ollama-a")
+    [event] = detect([], scope="http://ollama-a")
     assert event["cause"] == "external"
 
 
@@ -312,7 +308,7 @@ def test_legacy_ok_action_attributes_canonical_bare_name(tmp_path):
     detect(holder)
     clk.tick(2)
     log.write_text(
-        '{"ts":"2026-07-16T18:00:02Z","type":"action","kind":"ollama",'
+        '{"ts":"2026-07-16T18:00:02Z","type":"action","kind":"ollama","scope":"http://ollama",'
         '"target":"llama3.2","action":"unload","actor":"legacy","outcome":"ok"}\n',
         encoding="utf-8",
     )
@@ -328,14 +324,14 @@ def test_future_successful_action_is_not_used_for_attribution(tmp_path):
     detect(holder)
     future = _T0 + timedelta(seconds=30)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
-                     outcome="succeeded", now_fn=lambda: future, path=log)
+                     outcome="succeeded", scope=OLLAMA, now_fn=lambda: future, path=log)
     clk.tick(1)
     [event] = detect([])
     assert event["cause"] == "external"
 
 
 def _sample(free_mb=1000, state="ok"):
-    return {"free_mb": free_mb, "used_mb": 23000, "total_mb": 24576,
+    return {"scope": "gpu:0", "free_mb": free_mb, "used_mb": 23000, "total_mb": 24576,
             "non_local_mb": 0, "state": state, "loaded_count": 1}
 
 
@@ -415,8 +411,6 @@ def test_maybe_log_sample_never_raises_on_event_append_failure(tmp_path, monkeyp
 
 
 def test_maybe_log_sample_never_raises_on_a_non_mapping_sample(tmp_path):
-    # ``**sample`` is the one unguarded-looking expression in the function; a
-    # caller passing garbage must still not break the tool call.
     assert audit.maybe_log_sample(
         None, state_path=tmp_path / "s.json",
         log_path=tmp_path / "e.jsonl") is False

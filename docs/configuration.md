@@ -95,9 +95,12 @@ readings to one device. Ollama's `/api/ps` response is global to the configured
 Ollama server and does not say which GPU holds each model. On a multi-GPU or
 remote-Ollama setup, a loaded model may therefore be listed without proof that
 it resides on the selected local GPU. Check the response's `scope` and
-`observations` before combining those facts. GPU rows also include the device
-UUID, which lets operators verify that an index
-still names the intended card after hardware or driver changes.
+`observations` before combining those facts. A model that is partly on the CPU,
+and that no local runner can be matched to, keeps `pressure` at `unknown` where
+it would read `ok`: it may be this GPU that ran short. So does one whose matched
+runners are on different GPUs. GPU rows also include the
+device UUID, which lets operators verify that an index still names the intended
+card after hardware or driver changes.
 
 ### Observation health
 
@@ -107,6 +110,11 @@ scope; failures also include `error`. Unavailable model/process data is returned
 as `null`; GPU failures retain `gpus=[]` with unavailable metadata and
 `free_mb=null`. This distinction lets callers separate “no models/processes”
 from “the source could not be queried.”
+
+Each GPU driver reading a call waits for has 5 seconds to answer. One that does
+not is reported as unavailable, or under `coordination` as `gaps.busy`, instead
+of hanging the call, and later readings of its kind fail at once until it
+returns.
 
 Process metadata also reports whether non-local memory is covered, and when it
 is not, `gaps.non_local_memory` says why. On Windows, `non_local_memory` is
@@ -126,8 +134,8 @@ gap. A
 failed reading, or an interval longer than three seconds (a sleeping machine, a
 stalled collector), starts a new window, so two windows never join. If the
 sampler cannot find the adapter, cannot read every one of its engine counters,
-or has stopped, the observation is unavailable and says why, and `gaps.paging`
-repeats the reason. On Linux no collector reads paging.
+or has stopped, the observation is unavailable and says why. On Linux no
+collector reads paging.
 
 ### Audit cost and coverage
 
@@ -140,11 +148,10 @@ reported as `totals.non_local_mb`; per-process readings only attribute it, so
 memory no visible process accounts for still counts, and an adapter whose
 counter cannot be read is unavailable rather than idle. Every process WDDM
 reports on the adapter is in the table; one NVML did not list appears with
-`kind: "wddm"`. The counter query opens once per server, which
-takes about half a second on the first status call; later reads take well
+`kind: "wddm"`. The counter query opens once per server; later reads take well
 under a millisecond. The observation's `device` is the GPU's PCI address, from
 the same NVML session as its processes. Identity is then read through ctypes,
-with no subprocess: names from one Toolhelp snapshot, command lines from
+with no subprocess: names from `NtQuerySystemInformation`, command lines from
 `NtQueryInformationProcess`. A process Windows denies to a non-elevated server,
 such as `dwm.exe`, keeps its name but has `cmdline: null`. Exited processes
 remain in the inventory with `name: null` and `cmdline: null`.
@@ -193,6 +200,7 @@ out of the bounded log.
 | `free_mb` is `null` or `gpus` is empty | Read `observations.gpu.error`. It names NVML and, when NVML was unusable, `nvidia-smi`, the fallback; run `nvidia-smi` in the server's environment to check the driver, and confirm the configured `VRAM_MCP_GPU_INDEX` is present. |
 | `loaded` is `null` | Read `observations.ollama.error`, then check `ollama ps` and `OLLAMA_BASE_URL`. A known empty list means Ollama was reached and reported no resident models. |
 | `busy` is `null` | NVML activity or model-to-process correlation is unavailable. Check access to runner processes and the model directory; keep explicit claims for work in use. |
+| “GPU reading did not finish” or “an earlier GPU reading has not returned” | The GPU driver is not answering. If it does not recover, restart the server, and the driver if that is not enough. |
 | A mutation returns `outcome="unknown"` | Read its observation metadata. If `pending_until` is present, the Ollama request may still finish; do not retry that model before then. For `ensure_free`, inspect `attempts` for a pending eviction. |
 | `warm` is refused | Read `summary`, `reason`, and `observations`. Fix unavailable residency/ledger health or GPU capacity readings (`free_unknown`), or resolve a reservation. `force=true` overrides admission policy, but still requires a healthy coordination ledger. |
 | `warm` returns `reason="load_timeout"` | Ollama did not answer within the timeout and may have cancelled the load. Wait for `pending_until`, then retry with a larger `timeout_seconds` or raise `VRAM_MCP_LOAD_TIMEOUT`. |

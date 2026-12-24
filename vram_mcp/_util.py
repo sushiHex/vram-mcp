@@ -46,18 +46,21 @@ def bytes_to_mb(value, *, round_up: bool = False) -> Optional[int]:
         return None
 
 
-def run_capture(cmd: list[str], timeout: int) -> Optional[str]:
-    """Run ``cmd`` and return stdout, or ``None`` on ANY failure (missing
-    binary, timeout, non-zero exit). For callers whose contract is
-    best-effort telemetry — never raises."""
+def run_checked(cmd: list[str], timeout: float) -> str:
+    """Run ``cmd`` and return stdout. Raises on a missing binary, a timeout or
+    a non-zero exit."""
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout, check=True).stdout
+
+
+def run_capture(cmd: list[str], timeout: float) -> Optional[str]:
+    """:func:`run_checked`, or ``None`` on ANY failure. For callers whose
+    contract is best-effort telemetry — never raises."""
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, check=True,
-        )
+        return run_checked(cmd, timeout)
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
         # FileNotFoundError is an OSError subclass — one tuple covers both.
         return None
-    return result.stdout
 
 
 _REPLACE_ATTEMPTS = 10
@@ -276,22 +279,15 @@ def _parse_lines(lines) -> Iterator:
             continue
 
 
-def _read_lines(path: Path) -> list[str]:
-    try:
-        return path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-
-
-def read_jsonl(path: Path) -> list:
-    return list(_parse_lines(_read_lines(path)))
-
-
 def iter_jsonl_newest_first(path: Path) -> Iterator:
     """A JSONL file's values from the last line back, parsed only as far as the
     caller reads: a caller that wants the newest few rows of a capped log
     skips decoding the thousands behind them, which is most of the cost."""
-    return _parse_lines(reversed(_read_lines(path)))
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    return _parse_lines(reversed(lines))
 
 
 def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:

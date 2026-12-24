@@ -139,11 +139,9 @@ def _result(outcome, state, reason=None, handle=None, record=None):
 
 class KokoroLoader:
     def __init__(self, profile_path, *, gpu_reading, spawn=subprocess.Popen,
-                 ledger_path=None, platform=sys.platform, monitor=True,
-                 interpreter_probe=verify_interpreter):
+                 platform=sys.platform, monitor=True, interpreter_probe=verify_interpreter):
         self.profile_path = profile_path
-        self.gpu_reading, self.spawn = gpu_reading, spawn
-        self.ledger_path, self.platform = ledger_path, platform
+        self.gpu_reading, self.spawn, self.platform = gpu_reading, spawn, platform
         self.interpreter_probe = interpreter_probe
         self._lock = threading.RLock()
         self._records = {}
@@ -153,15 +151,10 @@ class KokoroLoader:
         self._thread = None
         self._monitor = monitor
 
-    def _ledger(self, method, *args, **kwargs):
-        return getattr(claims, method)(*args, path=self.ledger_path, **kwargs)
-
     def load(self, owner, request_id, connect_port, token):
         """Return launch acceptance only; Hermes independently checks CUDA readiness."""
         with self._lock:
-            reservation = operation = None
-            record = None
-            answer = None
+            reservation = operation = record = answer = None
             try:
                 require(not self._closed, 'closed')
                 require(not self._shutdown_required, 'scoped_server_shutdown_required')
@@ -187,13 +180,13 @@ class KokoroLoader:
                 environment['PYTHONDONTWRITEBYTECODE'] = '1'
                 self.interpreter_probe(p, environment)
                 try:
-                    reservation = self._ledger('reserve', p['reserve_gb'], 'kokoro-loader',
-                                               'owned Kokoro worker', ttl_seconds=_TTL)['claim_id']
-                except (ValueError, OSError):
+                    reservation = claims.reserve(p['reserve_gb'], 'kokoro-loader',
+                                                 'owned Kokoro worker', ttl_seconds=_TTL)['claim_id']
+                except claims.LEDGER_ERRORS:
                     raise Refusal('admission_unavailable') from None
-                operation = self._ledger('begin_operation', 'vram-mcp/kokoro', 'warm',
-                                         scope=gpu_scope(p['gpu_index']))
-                require(operation.get('ok') is True, 'admission_pending')
+                operation = claims.begin_operation('vram-mcp/kokoro', 'warm',
+                                                   scope=gpu_scope(p['gpu_index']))
+                require(operation['ok'], 'admission_pending')
                 reading = self.gpu_reading()
                 require(reading.known and type(reading.data) is list and len(reading.data) == 1,
                         'gpu_unknown')
@@ -204,7 +197,7 @@ class KokoroLoader:
                 free = gpu.get('free_mb')
                 require(is_finite_number(free) and free >= 0,
                         'gpu_unknown')
-                active = self._ledger('list_claims')
+                active = claims.list_claims()
                 require(any(r.get('claim_id') == reservation for r in active),
                         'reservation_missing')
                 require(free - core.reserved_mb(active) >= p['headroom_mb'],
@@ -241,63 +234,56 @@ class KokoroLoader:
                     record['spawn_unknown'] = True
                     record['state'] = 'cleanup_unknown'
                     raise
-                if not self._ledger('renew', reservation, ttl_seconds=_TTL).get('ok'):
+                if not claims.renew(reservation, ttl_seconds=_TTL)['ok']:
                     raise RuntimeError('reservation_lost')
                 record['state'] = 'launch_accepted'
-                answer = self._view(handle, record)
             except Refusal as exc:
                 answer = _result('refused', 'refused', str(exc))
             except Exception:
-                if record is not None and record['spawn_unknown']:
-                    answer = self._view(handle, record)
-                elif record is not None and record['process'] is not None:
+                if record is None:
+                    answer = _result('failed', 'refused', 'launch_failed')
+                elif not record['spawn_unknown']:
                     record['failure'] = 'launch_failed'
                     self._settle(record)
-                    answer = self._view(handle, record)
-                else:
-                    if record is not None:
-                        record['state'] = 'stopped'
-                        record['failure'] = 'launch_failed'
-                        answer = self._view(handle, record)
-                    else:
-                        answer = _result('failed', 'refused', 'launch_failed')
+            except BaseException:
+                # An interrupted caller never learns the operation id, so the
+                # launch it can no longer stop must not outlive this call.
+                if record is not None:
+                    record['failure'] = 'launch_failed'
+                    self._settle(record)
+                raise
             finally:
-                if operation is not None and operation.get('ok') is True:
-                    if record is not None and record['state'] == 'cleanup_unknown':
-                        # Keep the existing OS-backed warm lease when startup
-                        # cannot prove settlement, even if its claim expired.
-                        record['admission'] = operation['operation_id']
-                    else:
-                        try:
-                            if record is None:
-                                self._finish_admission({'admission': operation['operation_id']})
-                            else:
-                                self._finish_admission(record)
-                        except Exception:
-                            if record is not None:
-                                self._settle(record)
-                                record['failure'] = 'admission_finalize_failed'
-                                answer = self._view(handle, record)
-                            else:
-                                self._shutdown_required = True
-                                answer = _result('unknown', 'cleanup_unknown',
-                                                 'scoped_server_shutdown_required')
-                if reservation is not None and (record is None or (
-                        record['process'] is None and not record['spawn_unknown'])):
+                # A record owns its reservation: settling it releases both.
+                if reservation is not None and record is None:
                     try:
-                        self._ledger('release', reservation)
+                        claims.release(reservation)
                     except Exception:
-                        if not self._shutdown_required:
-                            answer = _result('unknown', 'cleanup_unknown', 'reservation_release_unproven')
-            if record is not None and record['state'] == 'cleanup_unknown':
+                        answer = _result('unknown', 'cleanup_unknown', 'reservation_release_unproven')
+                # When startup cannot prove settlement the record keeps its
+                # OS-backed warm lease, even if its claim expired.
+                if operation is not None and operation['ok'] and (
+                        record is None or record['state'] != 'cleanup_unknown'):
+                    try:
+                        self._finish_admission(record or {'admission': operation['operation_id']})
+                    except BaseException as exc:
+                        if record is None:
+                            self._shutdown_required = True
+                            answer = _result('unknown', 'cleanup_unknown',
+                                             'scoped_server_shutdown_required')
+                        else:
+                            self._settle(record)
+                            record['failure'] = 'admission_finalize_failed'
+                        if not isinstance(exc, Exception):
+                            raise
+            if record is not None and (answer is None or record['state'] == 'cleanup_unknown'):
                 return self._view(handle, record)
             return answer
 
     def _view(self, handle, record):
         state = record['state']
-        if state == 'stopped' and record.get('failure'):
+        if state == 'stopped' and record['failure']:
             return _result('failed', state, record['failure'], handle, record)
-        if record.get('spawn_unknown'):
+        if record['spawn_unknown']:
             return _result('unknown', 'cleanup_unknown', 'launch_outcome_unknown', handle)
         return _result('unknown' if state == 'cleanup_unknown' else 'succeeded',
                        state, 'cleanup_unproven' if state == 'cleanup_unknown' else None,
@@ -330,7 +316,7 @@ class KokoroLoader:
                     self._settle(record)
 
     def _settle(self, record):
-        if record.get('spawn_unknown'):
+        if record['spawn_unknown']:
             record['state'] = 'cleanup_unknown'
             return
         process = record['process']
@@ -351,7 +337,7 @@ class KokoroLoader:
             self._capture_exit(record, code)
             if process is not None and code is None:
                 raise RuntimeError('still_running')
-            self._ledger('release', record['reservation'])
+            claims.release(record['reservation'])
             self._finish_admission(record)
             record['process'] = None
             record['state'] = 'stopped'
@@ -367,9 +353,8 @@ class KokoroLoader:
                 record['worker_exit_category'] = WORKER_EXIT_CATEGORIES.get(code)
 
     def _finish_admission(self, record):
-        operation = record.get('admission')
-        if operation is not None:
-            result = self._ledger('finish_operation', operation)
+        if record['admission'] is not None:
+            result = claims.finish_operation(record['admission'])
             if type(result.get('ok')) is not bool or result.get('retained') is not False:
                 raise RuntimeError('admission_release_unproven')
             record['admission'] = None
@@ -380,11 +365,10 @@ class KokoroLoader:
                 continue
             process = record['process']
             try:
-                if record.get('spawn_unknown'):
-                    self._ledger('renew', record['reservation'], ttl_seconds=_TTL)
-                elif process is None or process.poll() is not None:
-                    self._settle(record)
-                elif not self._ledger('renew', record['reservation'], ttl_seconds=_TTL).get('ok'):
+                if record['spawn_unknown']:
+                    claims.renew(record['reservation'], ttl_seconds=_TTL)
+                elif (process is None or process.poll() is not None
+                      or not claims.renew(record['reservation'], ttl_seconds=_TTL)['ok']):
                     self._settle(record)
             except Exception:
                 self._settle(record)

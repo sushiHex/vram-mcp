@@ -126,14 +126,24 @@ release do not trigger an unload.
 ## Eviction and reservations
 
 `unload()` and `ensure_free()` protect models with an active claim or
-`busy=true`. Activity is a best-effort NVML reading from recent timestamped
-samples on the selected GPU; stale samples are ignored. `busy=null` supplies no
-protection by itself. Use claims even when activity readings are available.
+`busy=true`. Tags of one model share a runner, and unloading any of them unloads
+it, so while the runner is matched a claim on one tag protects them all.
+Activity is a best-effort NVML reading from recent timestamped samples on the
+selected GPU; stale samples are ignored. `busy=null` supplies no protection by
+itself. Use claims even when activity readings are available.
+
+A GPU driver that does not answer within 5 seconds is the exception. A model
+with a matched runner is then refused, because nothing says it is idle, and
+`force=True` overrides that. Later activity readings fail at once until the
+stuck one returns; if it never does, restart the server.
 
 `ensure_free(gb=8)` targets 8 × 1,024 MB on `VRAM_MCP_GPU_INDEX` only. It never
 borrows a second GPU's headroom. It unloads candidates by decreasing reported
 VRAM size, rechecks selected-device memory after each attempt, and reports
-skipped models in `declined`. Ollama's resident-model list is server-wide and
+skipped models in `declined`. A target larger than the GPU itself is refused
+with `reason="exceeds_capacity"` before anything is unloaded; a smaller target
+that turns out to be unreachable still unloads what it may, then reports
+`failed` or `refused`. Ollama's resident-model list is server-wide and
 does not identify placement, so a multi-GPU setup cannot prove every candidate
 belongs to the selected GPU. If capacity or Ollama residency is unavailable,
 `ensure_free` returns `outcome="unknown"` without evicting.
@@ -161,7 +171,7 @@ entry has this stable shape:
 | Field | Meaning |
 | --- | --- |
 | `operation_id` | Stable identifier for the mutation attempt. |
-| `model`, `kind`, `scope` | Canonical model, mutation kind (`warm` or `unload`), and selected GPU scope. |
+| `model`, `kind`, `scope` | Canonical model, mutation kind (`warm`, `unload` or `ensure_free`), and selected GPU scope. |
 | `started_at`, `expires_at`, `pending_until` | ISO timestamps. `pending_until` is the current retry boundary and normally equals `expires_at`. |
 | `lifecycle` | `in_flight` while the owner may still be doing backend work; `unknown` after the backend result could not be established; `unrecognized` for a record written by a newer vram-mcp whose state vocabulary this version lacks. |
 | `owner_live` | Whether the operation's OS owner lock is currently held. |
@@ -428,8 +438,8 @@ current observations.
 
 The response includes at most the 200 most recent raw samples and sets
 `samples_truncated` when more exist. Summary figures cover the queried retained
-samples, not just the returned raw subset; the implementation queries at most
-10,000 samples. Event retention can shorten the available history. An empty
+samples, not just the returned raw subset. Event retention can shorten the
+available history. An empty
 window is not evidence of stable memory, and a null latest reading is unknown.
 
 See [configuration](configuration.md) for sampling, retention, and the effects

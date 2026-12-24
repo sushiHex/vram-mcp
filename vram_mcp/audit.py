@@ -8,26 +8,29 @@ tests).
 """
 from __future__ import annotations
 
-import math
 import re
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
+from typing import get_args
 
 from ._util import (
     STATE_DIR, append_jsonl_capped, iso, iter_jsonl_newest_first, load_json, locked, parse_iso,
     save_json_atomic, utc_now as _default_now,
 )
 from .models import canonical_model
+from .schemas import Outcome
+from .validation import is_finite_number
 
 DEFAULT_EVENTS_PATH = STATE_DIR / "events.jsonl"
 DEFAULT_LAST_SEEN_PATH = STATE_DIR / "last_seen.json"
 DEFAULT_SAMPLE_PATH = STATE_DIR / "last_sample.json"
+DEFAULT_EVENT_CAP = 5000
 SAMPLE_INTERVAL_SECONDS = 60.0
 
 _RECENT_ACTION_SECONDS = 10.0
 _HOLDER_KINDS = frozenset({"ollama", "process"})
-_ACTION_OUTCOMES = frozenset({"succeeded", "refused", "failed", "unknown"})
+_ACTION_OUTCOMES = frozenset(get_args(Outcome))
 
 
 def _canonical_target(target, kind: str):
@@ -52,10 +55,8 @@ _TOKEN = re.compile(r"[A-Za-z0-9_.:+-]{1,64}")
 
 
 def _is_audit_value(value) -> bool:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or is_finite_number(value):
         return True
-    if isinstance(value, (int, float)):
-        return math.isfinite(value)
     if isinstance(value, str):
         return _TOKEN.fullmatch(value) is not None
     if isinstance(value, list):
@@ -63,11 +64,19 @@ def _is_audit_value(value) -> bool:
     return False
 
 
+def _append_events(path: Path, events: list[dict], cap: int) -> None:
+    """Every writer of the log goes through its lock here, and takes it while
+    holding no other."""
+    with locked(path):
+        for event in events:
+            append_jsonl_capped(path, event, cap)
+
+
 def log_action(*, action: str, target: str, kind: str, actor: str = "unknown",
                force: bool = False, outcome: str = "succeeded", detail: str = "",
                scope: str | None = None, fields: dict | None = None,
                now_fn=_default_now, path: Path = DEFAULT_EVENTS_PATH,
-               cap: int = 5000) -> None:
+               cap: int = DEFAULT_EVENT_CAP) -> None:
     """Append one ``type="action"`` event. Best-effort — never raises.
 
     ``fields`` adds structured readings: numbers, flags, and short tokens
@@ -84,8 +93,7 @@ def log_action(*, action: str, target: str, kind: str, actor: str = "unknown",
                       "outcome": _normalized_outcome(outcome), "detail": detail})
         if scope is not None:
             event["scope"] = scope
-        with locked(path):
-            append_jsonl_capped(path, event, cap)
+        _append_events(path, [event], cap)
     except Exception:
         pass  # the audit may never break a tool call
 
@@ -115,17 +123,16 @@ def read_events(*, model: str | None = None, type: str | None = None,
     return rows
 
 
-def meaningful_holders(loaded_models, process_table, threshold_mb: int) -> list[dict]:
-    """Holders worth tracking: every Ollama model, plus non-Ollama processes
-    holding >= ``threshold_mb`` dedicated VRAM (size is the filter, not names)."""
+def model_holders(loaded: list[dict]) -> list[dict]:
+    """Every loaded Ollama model, as a holder worth tracking."""
+    return [{"key": f"ollama:{m['name']}", "target": m["name"], "kind": "ollama",
+             "size_mb": m["size_vram_mb"]} for m in loaded]
+
+
+def process_holders(process_table: list[dict], threshold_mb: int) -> list[dict]:
+    """Non-Ollama processes holding >= ``threshold_mb`` dedicated VRAM (size is
+    the filter, not names)."""
     holders = []
-    for m in loaded_models:
-        name = m.get("name")
-        if not name:
-            continue
-        name = _canonical_target(name, "ollama")
-        holders.append({"key": f"ollama:{name}", "target": name,
-                        "kind": "ollama", "size_mb": m.get("size_vram_mb")})
     for p in process_table:
         size = p.get("size_mb")
         if size is not None and size >= threshold_mb:
@@ -137,25 +144,18 @@ def meaningful_holders(loaded_models, process_table, threshold_mb: int) -> list[
     return holders
 
 
-def _recent_action_for(target: str, now: datetime, log_path: Path,
-                       scope: str | None = None):
+def _recent_action_for(target: str, now: datetime, log_path: Path, scope: str):
     """The most recent unload/ensure_free action on ``target`` within the
-    attribution window, else None. ``read_events`` is newest-first."""
+    attribution window, else None. ``read_events`` is newest-first. An action
+    against another Ollama endpoint cannot explain this ``scope``."""
     floor = now.timestamp() - _RECENT_ACTION_SECONDS
-    for e in read_events(model=target, type="action", limit=5000, path=log_path):
-        # An action against another Ollama endpoint cannot explain this scope.
-        # Legacy/default observations only match legacy/default actions.
-        if e.get("scope") != scope:
-            continue
+    for e in read_events(model=target, type="action", limit=None, scope=scope, path=log_path):
         if e.get("action") not in ("unload", "ensure_free"):
             continue
         if _normalized_outcome(e.get("outcome")) != "succeeded":
             continue
-        ts = e.get("ts")
-        if not ts:
-            continue
         try:
-            when = parse_iso(ts).timestamp()
+            when = parse_iso(e.get("ts")).timestamp()
         except ValueError:
             continue
         if floor <= when <= now.timestamp():
@@ -163,17 +163,13 @@ def _recent_action_for(target: str, now: datetime, log_path: Path,
     return None
 
 
-def _holder_event(type_: str, holder: dict, now: datetime, scope: str | None,
-                  **fields) -> dict:
-    event = {"ts": iso(now), "type": type_, "kind": holder["kind"],
-             "target": holder["target"], "size_mb": holder.get("size_mb"), **fields}
-    if scope is not None:
-        event["scope"] = scope
-    return event
+def _holder_event(type_: str, holder: dict, now: datetime, scope: str, **fields) -> dict:
+    return {"ts": iso(now), "type": type_, "kind": holder["kind"],
+            "target": holder["target"], "size_mb": holder.get("size_mb"), **fields,
+            "scope": scope}
 
 
-def _disappeared_event(holder: dict, now: datetime, log_path: Path,
-                       scope: str | None = None) -> dict:
+def _disappeared_event(holder: dict, now: datetime, log_path: Path, scope: str) -> dict:
     if holder["kind"] != "ollama":
         return _holder_event(
             "disappeared", holder, now, scope, cause="unattributed",
@@ -228,137 +224,70 @@ def _normalize_holder_map(holders) -> dict:
     return normalized
 
 
-def _observation_time(value, fallback: datetime) -> datetime:
-    when = fallback if value is None else (parse_iso(value) if isinstance(value, str) else value)
-    if not isinstance(when, datetime):
-        raise TypeError("observed_at must be a datetime or ISO timestamp")
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return when.astimezone(timezone.utc)
-
-
-def _baseline_domain(state: dict, scope: str | None,
-                     default_existed: bool) -> tuple[dict, bool]:
-    """Return a baseline domain and whether it existed before this read."""
-    if scope is None:
-        return state, default_existed
-    domain = _scope_slot(state, scope)
-    if _is_baseline(domain):
-        return domain, True
-    domain.clear()
-    domain.update(holders={}, observed_at={}, initialized_kinds=[])
-    return domain, False
-
-
-def detect_and_log(current_holders, *, last_seen_path: Path = DEFAULT_LAST_SEEN_PATH,
+def detect_and_log(current_holders: list[dict], *, kind: str, scope: str, observed_at: str,
+                   last_seen_path: Path = DEFAULT_LAST_SEEN_PATH,
                    log_path: Path = DEFAULT_EVENTS_PATH, now_fn=_default_now,
-                   cap: int = 5000, observed_at=None,
-                   observed_kinds: set[str] | None = None,
-                   scope: str | None = None) -> list[dict]:
-    """Diff one successful observation against its scoped last-seen baseline.
+                   cap: int = DEFAULT_EVENT_CAP) -> list[dict]:
+    """Diff one successful reading of ``kind`` holders against the last-seen
+    baseline of its ``scope``, and replace that kind's part of the baseline.
 
-    ``None`` means the source was unavailable; a successful empty result is
-    represented by ``[]``. Only ``observed_kinds`` are diffed and replaced.
-    Older source timestamps are ignored. Returns emitted events and never
-    raises out to the caller.
+    A reading older than the baseline is ignored. Returns emitted events and
+    never raises out to the caller.
     """
     emitted: list[dict] = []
     try:
-        # ``None`` is the unavailable-reading sentinel. It must not turn every
-        # last-known holder into a disappearance.
-        if current_holders is None:
-            return []
-        kinds = (_HOLDER_KINDS if observed_kinds is None
-                 else frozenset(observed_kinds) & _HOLDER_KINDS)
-        if not kinds:
-            return []
         with locked(last_seen_path):
             now = now_fn()
-            source_time = _observation_time(observed_at, now)
-            # Missing, unreadable or wrong-shape all mean 'no baseline': a
-            # fresh first run that must NOT emit appeared/disappeared events.
-            prev = load_json(last_seen_path, lambda: None, _is_baseline)
-            state_existed = prev is not None
-            if prev is None:
-                prev = {"holders": {}}
-            domain, domain_existed = _baseline_domain(prev, scope, state_existed)
-            prev_map = _normalize_holder_map(domain["holders"].values())
-            # Keys carry their kind, and only accepted kinds are read below, so
-            # holders of an unobserved kind may stay in the map.
-            cur_map = _normalize_holder_map(current_holders)
-
-            recorded_times = domain.get("observed_at", {})
-            if not isinstance(recorded_times, dict):
-                recorded_times = {}
+            source_time = parse_iso(observed_at)
+            state = load_json(last_seen_path, lambda: {"holders": {}}, _is_baseline)
+            domain = _scope_slot(state, scope)
+            if not _is_baseline(domain):
+                domain.clear()
+                domain.update(holders={}, observed_at={}, initialized_kinds=[])
+            times = domain.get("observed_at")
+            if not isinstance(times, dict):
+                times = {}
+            try:
+                last = parse_iso(times.get(kind))
+                if source_time < last.replace(tzinfo=last.tzinfo or timezone.utc):
+                    return []
+            except (TypeError, ValueError):
+                pass    # no usable time to compare with
             initialized = domain.get("initialized_kinds")
             if not isinstance(initialized, list):
-                # A legacy valid baseline represented successful observation of
-                # both kinds, even though it did not save that metadata.
-                initialized = list(_HOLDER_KINDS) if domain_existed else []
-            initialized_set = set(initialized) & _HOLDER_KINDS
+                # A baseline without this field recorded both kinds.
+                initialized = _HOLDER_KINDS
 
-            accepted_kinds = set()
-            for kind in kinds:
-                previous_time = recorded_times.get(kind)
-                if previous_time:
-                    try:
-                        if source_time < _observation_time(previous_time, now):
-                            continue
-                    except (TypeError, ValueError):
-                        pass
-                accepted_kinds.add(kind)
-
-            if not accepted_kinds:
-                return []
-
-            for kind in sorted(accepted_kinds):
-                old_for_kind = {key: h for key, h in prev_map.items()
-                                if h.get("kind") == kind}
-                new_for_kind = {key: h for key, h in cur_map.items()
-                                if h.get("kind") == kind}
-                for key, holder in old_for_kind.items():
-                    if key not in new_for_kind:
-                        emitted.append(_disappeared_event(holder, now, log_path, scope))
-                if kind in initialized_set:
-                    for key, holder in new_for_kind.items():
-                        if key not in old_for_kind:
-                            emitted.append(_holder_event("appeared", holder, now, scope,
-                                                         detail="now holding VRAM"))
-
-                prev_map = {key: h for key, h in prev_map.items()
-                            if h.get("kind") != kind}
-                prev_map.update(new_for_kind)
-                # Source precision, so near-concurrent reads order correctly.
-                recorded_times[kind] = iso(source_time, "microseconds")
-                initialized_set.add(kind)
+            stored = _normalize_holder_map(domain["holders"].values())
+            old = {key: h for key, h in stored.items() if h["kind"] == kind}
+            new = _normalize_holder_map(current_holders)
+            emitted += [_disappeared_event(h, now, log_path, scope)
+                        for key, h in old.items() if key not in new]
+            # A kind's first reading has nothing to compare with: it sets the
+            # baseline without reporting every holder as newly appeared.
+            if kind in initialized:
+                emitted += [_holder_event("appeared", h, now, scope, detail="now holding VRAM")
+                            for key, h in new.items() if key not in old]
 
             # Baseline is saved BEFORE we release the last_seen lock, so a
             # concurrent session already sees the holder gone and won't re-log it.
-            domain["holders"] = prev_map
-            domain["observed_at"] = recorded_times
-            domain["initialized_kinds"] = sorted(initialized_set)
-            save_json_atomic(last_seen_path, prev)
+            domain["holders"] = {
+                **{key: h for key, h in stored.items() if h["kind"] != kind}, **new}
+            # Source precision, so near-concurrent reads order correctly.
+            domain["observed_at"] = {**times, kind: iso(source_time, "microseconds")}
+            domain["initialized_kinds"] = sorted(_HOLDER_KINDS & {*initialized, kind})
+            save_json_atomic(last_seen_path, state)
+        if emitted:     # outside the last_seen lock, so the two never nest
+            _append_events(log_path, emitted, cap)
     except Exception:
-        return emitted
-    # Append events OUTSIDE the last_seen lock, under the EVENTS lock, so both
-    # writers of events.jsonl (this function and log_action) are serialized.
-    # Lock order is acyclic (last_seen is already released here; log_action
-    # never takes the last_seen lock), and best-effort — a failed append never
-    # breaks the caller.
-    if emitted:
-        try:
-            with locked(log_path):
-                for e in emitted:
-                    append_jsonl_capped(log_path, e, cap)
-        except Exception:
-            pass
+        pass
     return emitted
 
 
 def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_SECONDS,
                      state_path: Path = DEFAULT_SAMPLE_PATH,
                      log_path: Path = DEFAULT_EVENTS_PATH,
-                     now_fn=_default_now, cap: int = 5000) -> bool:
+                     now_fn=_default_now, cap: int = DEFAULT_EVENT_CAP) -> bool:
     """Append one ``type="sample"`` event, at most once per ``interval_seconds``
     for each scope (the sample's own ``scope`` key) across all sessions.
 
@@ -371,14 +300,11 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
     Returns True if a sample was written. Best-effort — never raises.
     """
     try:
-        if not isinstance(sample, dict):
-            return False
-        scope = sample.get("scope")
         now = now_fn()
         with locked(state_path):
             state = load_json(state_path, lambda: {},
                               lambda d: isinstance(d, dict))
-            sample_state = state if scope is None else _scope_slot(state, scope)
+            sample_state = _scope_slot(state, sample["scope"])
             last = sample_state.get("ts")
             if last:
                 try:
@@ -389,16 +315,7 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
                     pass  # unparsable timestamp -> treat as never sampled
             sample_state["ts"] = iso(now)
             save_json_atomic(state_path, state)
-    except Exception:
-        return False
-    # Appended OUTSIDE the state lock, under the EVENTS lock, so every writer of
-    # events.jsonl is serialized by one lock and none are nested. Building the
-    # event is inside the try too: ``**sample`` raises on a non-mapping, and
-    # nothing here may escape to the caller.
-    try:
-        event = {**sample, "ts": iso(now), "type": "sample"}
-        with locked(log_path):
-            append_jsonl_capped(log_path, event, cap)
+        _append_events(log_path, [{**sample, "ts": iso(now), "type": "sample"}], cap)
     except Exception:
         return False
     return True

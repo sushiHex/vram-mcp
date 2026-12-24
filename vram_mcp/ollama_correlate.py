@@ -22,10 +22,8 @@ degrades to ``None``/``{}`` on any parse/lookup failure rather than guessing,
 so a future Ollama layout change only turns a model's ``busy`` signal into
 "unknown," never breaks anything else.
 
-Because the correlation lives or dies on getting Ollama's TAG NAMING right,
-this module also owns the manifest path → tag name rule
-(:func:`_tag_name_from_manifest_parts`); ``models.canonical_model`` owns the
-bare name → ``:latest`` rule.
+A manifest's path spells the model's full name, which ``models.canonical_model``
+turns into the coordination key every other source uses.
 """
 
 from __future__ import annotations
@@ -39,11 +37,10 @@ from typing import Optional
 
 from . import winproc
 from ._util import run_capture
-from .validation import is_count
+from .models import RUNNER_NAMES, canonical_model, is_runner
 
 _BLOB_DIGEST_RE = re.compile(r"sha256-([0-9a-f]{64})", re.IGNORECASE)
 _MODEL_LAYER_MEDIA_TYPE = "application/vnd.ollama.image.model"
-_OFFICIAL_REGISTRY = "registry.ollama.ai"
 
 
 def _default_manifests_root() -> Path:
@@ -59,7 +56,7 @@ def _list_llama_server_processes_windows() -> list[dict]:
     try:
         out = []
         for pid, name in winproc.process_names().items():
-            if name.lower() != "llama-server.exe":
+            if not is_runner(name):
                 continue
             cmdline = winproc.command_line(pid)
             if cmdline is not None:
@@ -69,15 +66,15 @@ def _list_llama_server_processes_windows() -> list[dict]:
         return []
 
 
-def _list_llama_server_processes_posix(timeout: int = 5) -> list[dict]:
+def _list_llama_server_processes_posix() -> list[dict]:
     """``[{"pid": int, "cmdline": str}, ...]`` via ``ps``. ``[]`` on failure."""
-    stdout = run_capture(["ps", "-eo", "pid,args"], timeout)
+    stdout = run_capture(["ps", "-eo", "pid,args"], timeout=5)
     if stdout is None:
         return []
     out = []
     for line in stdout.splitlines()[1:]:
         line = line.strip()
-        if "llama-server" not in line:
+        if not any(name in line for name in RUNNER_NAMES):
             continue
         parts = line.split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
@@ -86,10 +83,9 @@ def _list_llama_server_processes_posix(timeout: int = 5) -> list[dict]:
     return out
 
 
-def _list_llama_server_processes(timeout: int = 5) -> list[dict]:
-    if sys.platform == "win32":
-        return _list_llama_server_processes_windows()
-    return _list_llama_server_processes_posix(timeout)
+def _list_llama_server_processes() -> list[dict]:
+    return (_list_llama_server_processes_windows() if sys.platform == "win32"
+            else _list_llama_server_processes_posix())
 
 
 def _extract_blob_digests(cmdline: str) -> list[str]:
@@ -101,29 +97,11 @@ def _extract_blob_digests(cmdline: str) -> list[str]:
     returning all of them is both simpler and immune to quoting issues.
     Lowercased; order preserved; duplicates removed.
     """
-    seen: dict[str, None] = {}
-    for match in _BLOB_DIGEST_RE.findall(cmdline):
-        seen.setdefault(match.lower())
-    return list(seen)
-
-
-def _tag_name_from_manifest_parts(registry_host: str, namespace: str,
-                                  name: str, tag: str) -> str:
-    """The tag name Ollama itself reports in ``/api/ps`` / ``/api/tags``.
-
-    * ``registry.ollama.ai`` + ``library`` → ``name:tag``
-    * ``registry.ollama.ai`` + other namespace → ``namespace/name:tag``
-    * any other registry host (e.g. ``hf.co``) → ``host/namespace/name:tag``
-    """
-    if registry_host == _OFFICIAL_REGISTRY:
-        if namespace == "library":
-            return f"{name}:{tag}"
-        return f"{namespace}/{name}:{tag}"
-    return f"{registry_host}/{namespace}/{name}:{tag}"
+    return list(dict.fromkeys(map(str.lower, _BLOB_DIGEST_RE.findall(cmdline))))
 
 
 def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
-    """One manifest-tree walk → model-layer digest → all tag names using it.
+    """One manifest-tree walk → model-layer digest → all canonical names using it.
 
     A manifest's path relative to ``manifests_root`` is always
     ``<registry-host>/<namespace>/<name>/<tag>`` — Ollama's on-disk layout
@@ -139,8 +117,9 @@ def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
         for manifest_path in manifests_root.glob("*/*/*/*"):
             if not manifest_path.is_file():
                 continue
-            rel = manifest_path.relative_to(manifests_root).parts
+            *path, tag = manifest_path.relative_to(manifests_root).parts
             try:
+                tag_name = canonical_model(f"{'/'.join(path)}:{tag}")
                 doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
@@ -149,7 +128,6 @@ def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
             layers = doc.get("layers", [])
             if not isinstance(layers, list):
                 continue
-            tag_name = _tag_name_from_manifest_parts(*rel)
             for layer in layers:
                 if not isinstance(layer, dict):
                     continue
@@ -165,28 +143,23 @@ def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
     return mapping
 
 
-def runner_pid_map(*, list_processes=None, manifests_root: Optional[Path] = None) -> dict[str, int]:
-    """Map every Ollama model tag currently served by a llama-server runner to that runner's PID.
+def runner_pid_map(*, list_processes=None,
+                   manifests_root: Optional[Path] = None) -> dict[str, tuple[int, ...]]:
+    """Map every Ollama model tag currently served by a llama-server runner to its runners' PIDs.
     ONE process listing + ONE manifest walk. A digest shared by several tags maps ALL those tags
-    to the runner's PID (any alias the caller asks about matches). {} on any failure."""
+    to the runner (any alias the caller asks about matches). A tag has several PIDs, in listing
+    order, when nothing tells them apart: two servers running one model, or two models whose
+    names differ only in case. {} on any failure."""
     try:
-        list_processes = list_processes or _list_llama_server_processes
-        manifests_root = manifests_root or _default_manifests_root()
-        processes = list_processes()
+        processes = (list_processes or _list_llama_server_processes)()
         if not processes:
             return {}
-        digest_tags = _digest_to_tags(manifests_root)
-        if not digest_tags:
-            return {}
-        result: dict[str, int] = {}
+        digest_tags = _digest_to_tags(manifests_root or _default_manifests_root())
+        pids: dict[str, dict[int, None]] = {}    # a dict, as an ordered set
         for proc in processes:
-            pid = proc.get("pid")
-            cmdline = proc.get("cmdline")
-            if not is_count(pid) or not isinstance(cmdline, str):
-                continue
-            for digest in _extract_blob_digests(cmdline):
+            for digest in _extract_blob_digests(proc["cmdline"]):
                 for tag in digest_tags.get(digest, ()):
-                    result[tag] = pid
-        return result
+                    pids.setdefault(tag, {})[proc["pid"]] = None
+        return {tag: tuple(found) for tag, found in pids.items()}
     except Exception:
         return {}

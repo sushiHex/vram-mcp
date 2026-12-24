@@ -17,22 +17,19 @@ from ._util import run_capture
 from .observations import Observation, gpu_scope
 from . import nvml as _nvml
 from . import winproc
-from .validation import is_count
 
 
 def windows_name_reader(pids) -> dict:
     """``{pid: {"name","cmdline"}}`` via :mod:`.winproc` for the given pids.
 
     Only PIDs Windows lists get an entry; one it denies keeps its name with
-    ``cmdline`` None. Non-integers are DROPPED, not coerced: this module never
-    raises, so a caller's junk gets identity-less rows. ``{}`` where the APIs
-    fail.
+    ``cmdline`` None. ``{}`` where the APIs fail.
     """
-    wanted = set(filter(is_count, pids))
+    wanted = set(pids)
     if not wanted:
         return {}
     try:
-        names = winproc.process_names()
+        names = winproc.process_names(wanted)
         return {pid: {"name": names[pid], "cmdline": winproc.command_line(pid)}
                 for pid in sorted(wanted) if pid in names}
     except OSError:
@@ -40,6 +37,15 @@ def windows_name_reader(pids) -> dict:
 
 
 _PS_NAME = re.compile(r"^\s*(\d+)\s+(\S+)\s+(.*)$")
+
+
+_COMM_CHARS = 15      # Linux cuts a process name to this
+
+
+def _full_name(comm: str, args: str) -> str:
+    """``comm``, or the program it was cut from where ``args`` shows it."""
+    program = args.split(None, 1)[0].rpartition("/")[2] if args else ""
+    return program if len(comm) == _COMM_CHARS and program.startswith(comm) else comm
 
 
 def posix_name_reader(pids, timeout: int = 5) -> dict:
@@ -57,7 +63,8 @@ def posix_name_reader(pids, timeout: int = 5) -> dict:
             continue
         pid = int(m.group(1))
         if pid in wanted:
-            names[pid] = {"name": m.group(2), "cmdline": m.group(3).strip()}
+            args = m.group(3).strip()
+            names[pid] = {"name": _full_name(m.group(2), args), "cmdline": args}
     return names
 
 
@@ -100,7 +107,6 @@ def _enrich_processes(
 def observe_processes(
     index: int = 0,
     *,
-    nvml=None,
     platform: Optional[str] = None,
     nvml_observer=None,
     name_reader=None,
@@ -119,7 +125,7 @@ def observe_processes(
     if name_reader is None:
         name_reader = (windows_name_reader if platform == "win32"
                        else posix_name_reader)
-    nvml_observation = nvml_observer(index, nvml=nvml)
+    nvml_observation = nvml_observer(index)
     source = "nvml+windows-process-identity" if platform == "win32" else "nvml+ps"
     scope = gpu_scope(index)
     device = nvml_observation.device
@@ -130,24 +136,17 @@ def observe_processes(
             error=nvml_observation.error or "NVML process telemetry unavailable",
             scope=scope, device=device, coverage=coverage,
         )
-    usage = non_local.observe(device) if non_local is not None else None
-    measured = usage.data if usage is not None and usage.known else None
-    rows = _enrich_processes(
-        nvml_observation.data or [], name_reader=name_reader,
-        non_local=measured.by_pid if measured is not None else None,
-    )
-    if measured is not None:
-        gap = None
-    elif usage is None:
-        gap = _NO_NON_LOCAL_READER
-    else:
-        gap = usage.error or "non-local memory reading failed"
-    coverage["non_local_memory"] = gap is None
+    usage = (non_local.observe(device) if non_local is not None
+             else Observation.unavailable("wddm:pdh", _NO_NON_LOCAL_READER))
+    measured = usage.data if usage.known else None
+    coverage["non_local_memory"] = usage.known
     return Observation(
-        rows, source, observed_at=nvml_observation.observed_at, scope=scope,
+        _enrich_processes(nvml_observation.data, name_reader=name_reader,
+                          non_local=measured.by_pid if measured else None),
+        source, observed_at=nvml_observation.observed_at, scope=scope,
         device=device, coverage=coverage,
-        gaps={"non_local_memory": gap} if gap else None,
-        totals={"non_local_mb": measured.total_mb} if measured is not None else None,
+        gaps=None if usage.known else {"non_local_memory": usage.error},
+        totals={"non_local_mb": measured.total_mb} if measured else None,
     )
 
 

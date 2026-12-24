@@ -29,16 +29,19 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from . import __version__
+from . import audit as _audit
 from . import claims as _claims
 from .claims import LEDGER_ERRORS
 from . import core
 from . import nvml as _nvml
+from . import procinfo as _procinfo
+from . import wddm as _wddm
 from ._util import iso, utc_now
 from .gpu import observe_gpu
 from .models import canonical_model
 from .observations import Observation, gpu_scope
-from .validation import is_count, is_finite_number, is_nonblank, nonblank_text
-from .ollama import OllamaClient
+from .validation import nonblank_text
+from .ollama import DEFAULT_BASE_URL, DEFAULT_RESIDENCY_TIMEOUT, OllamaClient
 from .ollama_correlate import runner_pid_map
 from .schemas import (
     ClaimResult, EnsureFreeResult, ListClaimsResult, ReleaseResult,
@@ -50,11 +53,8 @@ mcp = FastMCP("vram-mcp")
 # MCP SDK's own version to every client as if it were this server's.
 mcp._mcp_server.version = __version__
 
-_OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+_OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", DEFAULT_BASE_URL)
 
-from . import audit as _audit
-from . import procinfo as _procinfo
-from . import wddm as _wddm
 
 def _numeric_env(name: str, default, *, whole: bool = False, allow_zero: bool = False):
     try:
@@ -69,8 +69,8 @@ def _numeric_env(name: str, default, *, whole: bool = False, allow_zero: bool = 
 
 _AUDIT_ON = os.environ.get("VRAM_MCP_AUDIT", "1") != "0"
 _MEANINGFUL_MB = _numeric_env("VRAM_MCP_MEANINGFUL_MB", 512, whole=True)
-_EVENT_CAP = _numeric_env("VRAM_MCP_EVENT_CAP", 5000, whole=True)
-_SAMPLE_SECONDS = _numeric_env("VRAM_MCP_SAMPLE_SECONDS", 60)
+_EVENT_CAP = _numeric_env("VRAM_MCP_EVENT_CAP", _audit.DEFAULT_EVENT_CAP, whole=True)
+_SAMPLE_SECONDS = _numeric_env("VRAM_MCP_SAMPLE_SECONDS", _audit.SAMPLE_INTERVAL_SECONDS)
 # trend() output lands in an agent's context window, so the raw rows are capped
 # even though the SUMMARY is always computed over every row in the window.
 _TREND_SAMPLE_CAP = 200
@@ -91,7 +91,7 @@ _MAX_NUM_PARALLEL = 256
 
 
 def _load_timeout_setting():
-    value = _numeric_env("VRAM_MCP_LOAD_TIMEOUT", 110)
+    value = _numeric_env("VRAM_MCP_LOAD_TIMEOUT", DEFAULT_RESIDENCY_TIMEOUT)
     if value > _MAX_LOAD_TIMEOUT:
         raise ValueError(f"VRAM_MCP_LOAD_TIMEOUT must be at most {_MAX_LOAD_TIMEOUT} seconds")
     return value
@@ -160,21 +160,11 @@ async def stop_kokoro(owner: Any = None, operation_id: Any = None) -> KokoroResu
     return await _in_thread(_owned_kokoro().stop, owner, operation_id)
 
 
-def _lease_for(timeout) -> int:
-    """An operation lease that outlasts a request with this read timeout.
-
-    A live owner keeps its operation pending past the lease anyway; the lease
-    is what other sessions are told (``pending_until``) and how long a crashed
-    owner can block. The 10 s margin is the default's: 110 s inside 120 s.
-    """
-    return max(_claims._OPERATION_LEASE_SECONDS, math.ceil(timeout) + 10)
-
-
 def _gpu_reading():
     return observe_gpu(_GPU_INDEX)
 
 
-# One per server: its counter query costs ~0.5 s to open and ~0.2 ms to read.
+# One per server: it keeps its counter query open, so a read costs ~0.2 ms.
 _non_local = _wddm.NonLocalMemory(_GPU_INDEX) if sys.platform == "win32" else None
 # Samples driver paging once a second from startup, so a status call reads a
 # recent window instead of measuring one itself.
@@ -190,78 +180,58 @@ def _run_detection(status: dict) -> None:
     """Audit consumes successful observations; unavailable sources keep their baseline."""
     if not _AUDIT_ON:
         return
-    readings = status.get("observations", {})
-    for key, kind, values in (("ollama", "ollama", status.get("loaded")),
-                              ("processes", "process", status.get("other_processes"))):
-        reading = readings.get(key)
-        if values is None or reading is None or reading["status"] != "available":
-            continue
-        if kind == "process" and not all(reading.get("coverage", {}).get(key, False)
-                                         for key in ("compute_processes", "graphics_processes")):
-            continue
-        try:
-            holders = _audit.meaningful_holders(
-                values if kind == "ollama" else [], values if kind == "process" else [], _MEANINGFUL_MB)
-            _audit.detect_and_log(holders, observed_kinds={kind},
-                                  observed_at=reading["observed_at"], scope=reading["scope"], cap=_EVENT_CAP)
-        except Exception:
-            pass
-    gpus = status.get("gpus") or []
-    if not gpus:
-        return
+    readings, loaded, others = status["observations"], status["loaded"], status.get("other_processes")
+
+    def detect(kind: str, holders: list[dict], reading: dict) -> None:
+        _audit.detect_and_log(holders, kind=kind, scope=reading["scope"],
+                              observed_at=reading["observed_at"], cap=_EVENT_CAP)
+
     try:
-        pressure = status.get("pressure") or {}
-        gpu = gpus[0]
-        _audit.maybe_log_sample({
-            "scope": status.get("scope", gpu_scope(_GPU_INDEX)),
-            "device_uuid": gpu.get("uuid"),
-            "observed_at": readings.get("gpu", {}).get("observed_at"),
-            "free_mb": pressure.get("free_mb"), "used_mb": gpu.get("used_mb"),
-            "total_mb": gpu.get("total_mb"), "spill_mb": pressure.get("unexplained_spill_mb"),
-            "state": pressure.get("state"), "coverage": pressure.get("coverage"),
-            "loaded_count": len(status["loaded"]) if status.get("loaded") is not None else None,
-        }, interval_seconds=_SAMPLE_SECONDS, cap=_EVENT_CAP)
+        if loaded is not None:
+            detect("ollama", _audit.model_holders(loaded), readings["ollama"])
+        if others is not None:
+            covered = readings["processes"]["coverage"]
+            # Without one of NVML's two process lists, its holders would read as gone.
+            if covered["compute_processes"] and covered["graphics_processes"]:
+                detect("process", _audit.process_holders(others, _MEANINGFUL_MB), readings["processes"])
+        if status["gpus"]:
+            gpu, pressure = status["gpus"][0], status["pressure"]
+            _audit.maybe_log_sample({
+                "scope": status["scope"], "device_uuid": gpu["uuid"],
+                "observed_at": readings["gpu"]["observed_at"],
+                "free_mb": gpu["free_mb"], "used_mb": gpu["used_mb"], "total_mb": gpu["total_mb"],
+                "spill_mb": pressure["unexplained_spill_mb"],
+                "state": pressure["state"], "coverage": pressure["coverage"],
+                "loaded_count": None if loaded is None else len(loaded),
+            }, interval_seconds=_SAMPLE_SECONDS, cap=_EVENT_CAP)
     except Exception:
-        pass
+        pass  # the audit may never break a tool call
 
 
 def _fmt_free(free_mb) -> str:
     return "unknown (GPU reading unavailable)" if free_mb is None else f"{free_mb} MB"
 
 
-def _stable_claim_entries(records) -> list[dict] | None:
-    """Normalize legacy claim records before exposing them through MCP."""
-    if records is None:
-        return None
-    views = (_claims.claim_view(r) for r in records if isinstance(r, dict))
-    return [view for view in views if view is not None]
-
-
-def _as_boundary(value) -> str | None:
-    """A retry boundary is a non-blank ISO timestamp, or it is absent.
-
-    Ledger records are shared across versions and processes, so a boundary can
-    arrive as any JSON type. Narrowing here keeps a bad one out of ``max()``
-    and out of a caller's retry arithmetic, rather than letting it become a
-    time that sorts strangely or crashes the comparison.
-    """
-    return value if is_nonblank(value) else None
-
-
-# A Go duration Ollama accepts ("5m", "1h30m", "0.5h"), or -1 for forever.
-_KEEP_ALIVE = re.compile(r"-1|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h))+")
+# One part of a Go duration ("5m", "1h30m", "0.5h"), and each unit in milliseconds.
+_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)")
+_MILLISECONDS = {"ns": 1e-6, "us": 1e-3, "ms": 1, "s": 1e3, "m": 60e3, "h": 3600e3}
 
 
 def _valid_keep_alive(value) -> bool:
-    """A keep-alive that keeps the model loaded: -1, or a non-zero duration.
-    Zero means evict, which is ``unload``'s job, not ``warm``'s."""
-    return (isinstance(value, str) and _KEEP_ALIVE.fullmatch(value) is not None
-            and any(c in "123456789" for c in value))
+    """A keep-alive that keeps the model loaded: -1, or a part of at least 1 ms.
+    Zero means evict, which is ``unload``'s job, not ``warm``'s, and Go reads
+    "0.1ns" as zero. A millisecond stays well clear of how it rounds."""
+    if value == "-1":
+        return True
+    return (isinstance(value, str) and _DURATION_PART.sub("", value) == ""
+            and any(float(number) * _MILLISECONDS[unit] >= 1
+                    for number, unit in _DURATION_PART.findall(value)))
 
 
-def _latest_boundary(values) -> str | None:
-    """The latest valid retry boundary among ``values``, or ``None``."""
-    return max(filter(None, map(_as_boundary, values)), default=None)
+def _latest_boundary(entries) -> str | None:
+    """The latest ``pending_until`` among operation views or eviction attempts.
+    ``claims`` writes them as UTC ISO timestamps, which sort as text."""
+    return max(filter(None, (e["pending_until"] for e in entries)), default=None)
 
 
 def _empty_for(annotation) -> Any:
@@ -284,13 +254,13 @@ def _schema_fields(schema: type) -> tuple:
     return tuple(get_type_hints(schema).items())
 
 
-def _coordination_result(schema: type, result: dict | None = None, **overrides) -> dict:
+def _coordination_result(schema: type, result: dict) -> dict:
     """Project a tool's raw result onto exactly the fields ``schema`` declares.
 
     The schema is the single source of truth for the shape. Every declared
-    field is present — filled from the producer, an override, or the empty
-    value its type implies — so a field can never be added to a schema and
-    forgotten here, and two sibling schemas cannot silently drift apart.
+    field is present — filled from the producer or with the empty value its
+    type implies — so a field can never be added to a schema and forgotten
+    here, and two sibling schemas cannot silently drift apart.
 
     The reverse direction matters just as much and is not enforceable from
     inside this function: FastMCP validates against the schema and DROPS any
@@ -298,16 +268,8 @@ def _coordination_result(schema: type, result: dict | None = None, **overrides) 
     field therefore loses it in transit. ``tests/test_schema_contract.py``
     asserts the two key sets are equal, not merely compatible, so that class
     of loss fails a test instead of reaching an agent.
-
-    An override of ``None`` defers to whatever the producer supplied; a
-    non-``None`` override wins, since the caller knows the operation it just
-    performed better than the dict it is normalizing.
     """
-    normalized = dict(result or {})
-    for key, value in overrides.items():
-        if value is not None or key not in normalized:
-            normalized[key] = value
-    normalized.setdefault("ok", False)
+    normalized = dict(result)
     normalized.setdefault("outcome", "succeeded" if normalized["ok"] else "refused")
     if normalized["outcome"] == "unknown":
         # An unverified outcome must always say why it could not be confirmed.
@@ -319,7 +281,7 @@ def _coordination_result(schema: type, result: dict | None = None, **overrides) 
         normalized["retry_after"] = normalized["pending_until"]
     for field in ("claims", "reservations"):
         if field in normalized:
-            normalized[field] = _stable_claim_entries(normalized[field])
+            normalized[field] = [_claims.claim_view(r) for r in normalized[field]]
     for field, annotation in _schema_fields(schema):
         if field not in normalized:
             normalized[field] = _empty_for(annotation)
@@ -332,27 +294,29 @@ def _snapshot(correlate: bool = True) -> core.Snapshot:
     ``correlate=False`` reads the ledger alone, skipping the runner listing and
     NVML session that only loaded models need.
     """
-    return core.Snapshot.capture(
-        _claims.list_claims,
-        runner_pid_map if correlate else None,
-        (lambda pids: _nvml.nvml_busy_map(pids, index=_GPU_INDEX)) if correlate else None,
-    )
+    claims = _claims.list_claims()
+    if not correlate:
+        return core.Snapshot(claims, {}, {})
+    pid_map = runner_pid_map()
+    try:
+        return core.Snapshot(claims, pid_map, _nvml.nvml_busy_map(
+            sorted({pid for pids in pid_map.values() for pid in pids}), index=_GPU_INDEX))
+    except _nvml.Stalled as exc:
+        return core.Snapshot(claims, pid_map, {}, busy_error=str(exc))
 
 
 def _coordination_note(status: dict) -> str:
     """Name an unreadable ledger, so "no claims" never reads as "unreadable"."""
-    coordination = status["observations"].get("coordination") or {}
-    if coordination.get("status") != "unavailable":
-        return ""
-    return f" Coordination unavailable: {str(coordination.get('error')).rstrip('.')}."
+    error = status["observations"]["coordination"].get("error")
+    return "" if error is None else f" Coordination unavailable: {error.rstrip('.')}."
 
 
-def _active_claims() -> tuple[list, bool]:
-    """Active records plus explicit health for admission and status."""
+def _active_claims() -> list[dict] | None:
+    """Active claim records, or ``None`` when the ledger cannot be read."""
     try:
-        return _claims.list_claims(), True
+        return _claims.list_claims()
     except LEDGER_ERRORS:
-        return [], False
+        return None
 
 
 def _full_status() -> dict:
@@ -398,33 +362,18 @@ def _refused(summary: str, **fields) -> dict:
 
 
 def _vram_status_impl(cmdline_chars: int | None = _CMDLINE_CHARS) -> dict:
-    if cmdline_chars is not None and not is_count(cmdline_chars):
-        return _refused("cmdline_chars must be a non-negative integer, or null for whole command lines")
     status = _full_status()
-    # Detection and audit labels read the whole command lines; only the
-    # returned view is capped.
     _run_detection(status)
-    if "other_processes" in status:
-        status["other_processes"] = _cap_cmdlines(status["other_processes"], cmdline_chars)
-    n_gpu = len(status["gpus"])
-    n_loaded = len(status["loaded"]) if status["loaded"] is not None else "unknown"
-    p = status.get("pressure") or {}
-    state = p.get("state", "unknown")
-    # The pressure detail is the actionable half ("X MB has spilled to system
-    # RAM"), so surface it inline rather than making the caller dig into the
-    # payload — but only when there's something to say, and only via .get() so
-    # a partial pressure dict can never turn a status call into an exception.
-    detail = p.get("detail")
+    status["other_processes"] = _cap_cmdlines(status["other_processes"], cmdline_chars)
+    n_loaded = "unknown" if status["loaded"] is None else len(status["loaded"])
+    pressure = status["pressure"]
     status["summary"] = (
-        f"{n_gpu} GPU(s), {n_loaded} model(s) loaded, "
-        f"free: {_fmt_free(status['free_mb'])}, pressure: {state}."
-        # Only `ok` suppresses the detail: "No VRAM pressure detected." adds
-        # nothing to "pressure: ok". Every other state, `unknown` included,
-        # carries the reason for the verdict — and `unknown` is precisely where
-        # a reader cannot infer it, since which evidence was missing is the
-        # whole content of that answer.
-        + (f" {detail}" if detail and state != "ok" else "")
-        + _runtime_note(status.get("unmonitored_runtimes"))
+        f"{len(status['gpus'])} GPU(s), {n_loaded} model(s) loaded, "
+        f"free: {_fmt_free(status['free_mb'])}, pressure: {pressure['state']}."
+        # Every state but `ok` carries its reason, `unknown` above all: which
+        # evidence was missing is the whole content of that answer.
+        + ("" if pressure["state"] == "ok" else f" {pressure['detail']}")
+        + _runtime_note(status["unmonitored_runtimes"])
         + _coordination_note(status)
     )
     return status
@@ -484,19 +433,20 @@ def _action_result(
     operation_id: str | None = None, pending_until: str | None = None,
     retry_count: int = 0,
 ) -> dict:
-    result = _coordination_result(
-        ResidencyResult, result, model=model, operation_id=operation_id,
-        pending_until=pending_until, retry_count=retry_count,
-    )
+    result = _coordination_result(ResidencyResult, {
+        **result, "model": model, "operation_id": operation_id,
+        "pending_until": pending_until, "retry_count": retry_count})
     # The schema fills an absent summary with "", so test truthiness rather
     # than presence — an empty summary is as useless to a caller as none.
     if not result["summary"]:
         result["summary"] = (f"{action.capitalize()} '{model}': {result['outcome']}. "
                              + (result.get("detail") or result.get("reason") or ""))
     if _AUDIT_ON:
+        # A ledger error's text can name a file, and the audit outlives the call (#50).
+        detail = None if result["reason"] == "coordination_error" else result.get("detail")
         _audit.log_action(action=action, target=model, kind="ollama", actor=by,
                           force=force, outcome=result["outcome"],
-                          detail=result.get("detail") or result.get("reason") or "",
+                          detail=detail or result.get("reason") or "",
                           scope=_ollama.base_url, cap=_EVENT_CAP,
                           fields=_audit_fields(result))
     return result
@@ -522,7 +472,7 @@ def _audit_fields(result: dict) -> dict:
 
 
 def _mutate(model: str, kind: str, force: bool, by: str, perform,
-            timeout=None) -> dict:
+            timeout: float = _LOAD_TIMEOUT) -> dict:
     """Hold an operation intent through decision, request and reconciliation.
 
     ``timeout`` is the request's read timeout; the lease outlasts it.
@@ -531,45 +481,37 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
         model = canonical_model(model)
         by = nonblank_text(by, "by")
         slot = _claims.begin_operation(
-            model, kind, force, scope=gpu_scope(_GPU_INDEX),
-            lease_seconds=_lease_for(_LOAD_TIMEOUT if timeout is None else timeout))
+            model, kind, force, scope=gpu_scope(_GPU_INDEX), request_timeout=timeout)
         if not slot["ok"]:
             # Lift the blocking lease's boundary to the top level; the caller
             # asked when it may retry, not which record happens to hold it.
-            blocking = slot.get("operations") or []
-            return _action_result(
-                kind, model, by, force, slot,
-                pending_until=_latest_boundary(op.get("pending_until") for op in blocking),
-            )
+            return _action_result(kind, model, by, force, slot,
+                                  pending_until=_latest_boundary(slot.get("operations", ())))
         operation_id = slot["operation_id"]
         result = {"ok": False, "outcome": "unknown", "detail": "Operation interrupted"}
         try:
             result = perform(model)
         except LEDGER_ERRORS as exc:
-            result = {"ok": False, "outcome": "refused", "detail": str(exc)}
+            result = {"ok": False, "outcome": "refused", "reason": "coordination_error",
+                      "detail": str(exc)}
         finally:
-            reason = result.get("reason")
             try:
                 finished = _claims.finish_operation(
                     operation_id, uncertain=result["outcome"] == "unknown",
-                    reason=reason if isinstance(reason, str) else None,
-                )
+                    reason=result.get("reason"))
                 slot["expires_at"] = finished.get("expires_at", slot["expires_at"])
             except LEDGER_ERRORS as exc:
                 result["coordination_warning"] = f"Operation slot cleanup failed: {exc}"
-        if result["outcome"] == "unknown":
-            # _coordination_result makes the boundary the retry time too.
-            result["pending_until"] = slot["expires_at"]
         return _action_result(
             kind, model, by, force, result, operation_id=operation_id,
-            pending_until=_as_boundary(result.get("pending_until")),
+            # _coordination_result makes the boundary the retry time too.
+            pending_until=slot["expires_at"] if result["outcome"] == "unknown" else None,
             retry_count=slot["retry_count"],
         )
     except LEDGER_ERRORS as exc:
-        return _coordination_result(ResidencyResult, {
-            "ok": False, "outcome": "refused", "reason": "coordination_error",
-            "detail": str(exc), "summary": f"{kind.capitalize()} refused: {exc}",
-        }, model=model)
+        return _coordination_result(ResidencyResult, _refused(
+            f"{kind.capitalize()} refused: {exc}", reason="coordination_error",
+            detail=str(exc), model=model))
 
 
 def _unload_impl(model: str, force: bool, by: str, *, action: str = "unload") -> dict:
@@ -577,8 +519,8 @@ def _unload_impl(model: str, force: bool, by: str, *, action: str = "unload") ->
         if not force:
             protected, detail = core.is_protected(name, _snapshot())
             if protected:
-                return {"ok": False, "outcome": "refused", "protected": True,
-                        **detail, "detail": "Model is claimed or recently busy; force=True overrides protection"}
+                return {"ok": False, "outcome": "refused", "protected": True, **detail,
+                        "detail": f"{detail['detail']}; force=True overrides protection"}
         return _ollama.change_residency(name, 0, resident=False)
     return _mutate(model, action, force, by, perform)
 
@@ -602,12 +544,10 @@ def _ensure_free_impl(gb: float, force: bool, by: str) -> dict:
             evict_fn=lambda name: _unload_impl(name, force, by, action="ensure_free"),
         )
     except LEDGER_ERRORS as exc:
-        return _ensure_free_result({
-            "ok": False, "outcome": "refused", "reason": "coordination_error",
-            "detail": str(exc), "summary": f"Ensure free refused: {exc}",
-        })
-    active, ledger_ok = _active_claims()
-    result["reserved_mb"] = core.reserved_mb(active) if ledger_ok else None
+        return _coordination_result(EnsureFreeResult, _refused(
+            f"Ensure free refused: {exc}", reason="coordination_error", detail=str(exc)))
+    active = _active_claims()
+    result["reserved_mb"] = None if active is None else core.reserved_mb(active)
     result["summary"] = (
         f"Target {gb} GB: {result['outcome']}; {_fmt_free(result['free_mb'])} free. "
         f"Unloaded: {', '.join(result['unloaded']) or 'none'}."
@@ -620,33 +560,12 @@ def _ensure_free_impl(gb: float, force: bool, by: str) -> dict:
         result["summary"] += " Reserved capacity is unknown."
     elif result["reserved_mb"]:
         result["summary"] += f" {result['reserved_mb']} MB is reserved by other sessions."
-    return _ensure_free_result(result)
-
-
-def _ensure_free_result(result: dict) -> dict:
-    """Normalize ensure_free, projecting each eviction attempt onto its own schema.
-
-    Every scalar and collection ensure_free reports is declared on
-    ``EnsureFreeResult``, so the projection supplies them; ``attempts`` needs
-    naming because its entries are ``ResidencyResult`` and must be projected
-    against that shape rather than this one.
-
-    The batch's retry boundary is the latest one blocking any of its attempts.
-    ensure_free begins no operation of its own, so without lifting it the top
-    level would report "nothing pending" while an eviction inside it was
-    blocked until a lease lapsed — the caller would be told to retry
-    immediately, and be refused again.
-    """
-    attempts = [
-        _coordination_result(ResidencyResult, attempt, model=attempt.get("model"))
-        for attempt in result.get("attempts", []) if isinstance(attempt, dict)
-    ]
-    normalized = _coordination_result(
-        EnsureFreeResult, result,
-        pending_until=_latest_boundary(attempt["pending_until"] for attempt in attempts),
-    )
-    normalized["attempts"] = attempts
-    return normalized
+    # ensure_free begins no operation of its own. Without the latest boundary
+    # blocking an attempt, the top level would report "nothing pending" while an
+    # eviction inside it was blocked until a lease lapsed: the caller would be
+    # told to retry immediately, and be refused again.
+    result["pending_until"] = _latest_boundary(result.get("attempts", ()))
+    return _coordination_result(EnsureFreeResult, result)
 
 
 @mcp.tool()
@@ -660,10 +579,8 @@ async def ensure_free(gb: float, force: bool = False, by: str = "unknown") -> En
 
 
 def _warm_refused(reason: str, detail: str, model) -> dict:
-    return _coordination_result(ResidencyResult, {
-        "ok": False, "outcome": "refused", "reason": reason,
-        "detail": detail, "summary": detail,
-    }, model=model)
+    return _coordination_result(ResidencyResult, _refused(
+        detail, reason=reason, detail=detail, model=model))
 
 
 def _admission_refusal_detail(admission: dict, observations: dict, size_gap,
@@ -698,21 +615,7 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
     if not _valid_keep_alive(keep_alive):
         return _warm_refused(
             "invalid_keep_alive",
-            "keep_alive must be a positive duration (e.g. 5m) or -1; use unload() to evict", model)
-    if num_ctx is not None and (type(num_ctx) is not int or not 1 <= num_ctx <= _MAX_NUM_CTX):
-        return _warm_refused(
-            "invalid_num_ctx", f"num_ctx must be a whole number from 1 to {_MAX_NUM_CTX}", model)
-    if timeout_seconds is not None and not (
-            is_finite_number(timeout_seconds) and 0 < timeout_seconds <= _MAX_LOAD_TIMEOUT):
-        return _warm_refused(
-            "invalid_timeout",
-            f"timeout_seconds must be positive and at most {_MAX_LOAD_TIMEOUT}", model)
-    if type(num_parallel) is not int or not 1 <= num_parallel <= _MAX_NUM_PARALLEL:
-        return _warm_refused(
-            "invalid_num_parallel",
-            f"num_parallel must be a whole number from 1 to {_MAX_NUM_PARALLEL}", model)
-    if type(strict_fit) is not bool:
-        return _warm_refused("invalid_strict_fit", "strict_fit must be true or false", model)
+            "keep_alive must be at least 1ms (e.g. 5m) or -1; use unload() to evict", model)
     if strict_fit and force:
         # Strict mode exists so a scoped caller's fit check cannot be skipped.
         return _warm_refused(
@@ -736,52 +639,36 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
     def perform(name):
         admission = None
         observations = {}
-        kv_mb = None
-        size_gap = None
+        load = core.LoadEstimate(None, None, None, {})
         if not force:
             status = core.combined_status(_gpu_reading, _ollama)
             observations.update(status["observations"])
-            active, ledger_ok = _active_claims()
-            if not ledger_ok or status["loaded"] is None:
+            active = _active_claims()
+            if active is None or status["loaded"] is None:
                 return {"ok": False, "outcome": "refused", "reason": "observation_unavailable",
                         "observations": observations,
                         "detail": "Cannot check residency or reservations; retry after the source recovers"}
             # Ollama reloads a model whose num_ctx changes, so residency at
             # another (or an unreported) context costs a whole new load.
-            resident = any(canonical_model(row["name"]) == name
+            resident = any(row["name"] == name
                            and (num_ctx is None or row.get("context_length") == num_ctx)
                            for row in status["loaded"])
-            size = None
             if not resident:
-                sizes = _ollama.observe_tags()
-                observations["sizes"] = sizes.metadata()
-                size = sizes.data.get(name) if sizes.known else None
-                if size is None:
-                    size_gap = sizes.error or "model not listed by /api/tags"
-                if num_ctx is not None:
-                    show = _ollama.observe_show(name)
-                    observations["architecture"] = show.metadata()
-                    kv_mb, kv_gap = (core.kv_cache_mb(show.data, num_ctx, num_parallel)
-                                     if show.known else (None, show.error))
-                    if kv_mb is None:
-                        size_gap = f"KV cache for num_ctx={num_ctx} not estimated: {kv_gap}"
-                        size = None
-                    elif size is not None:
-                        size += kv_mb
-            reserved = core.reserved_mb(active)
+                load = core.estimate_load(_ollama, name, num_ctx, num_parallel)
+                observations.update(load.observations)
             allowed, admission = core.can_warm(
-                name, free_mb=status["free_mb"], reserved_mb=reserved,
-                model_size_mb=size, resident=resident, strict=strict_fit, margin_mb=margin,
+                free_mb=status["free_mb"], reserved_mb=core.reserved_mb(active),
+                model_size_mb=load.size_mb, resident=resident, strict=strict_fit, margin_mb=margin,
             )
             if not allowed:
                 return {"ok": False, "outcome": "refused", "refused": True, **admission,
-                        "observations": observations, **fit_inputs, "kv_cache_mb": kv_mb,
+                        "observations": observations, **fit_inputs, "kv_cache_mb": load.kv_mb,
                         "reservations": [r for r in active if r.get("kind") == "reservation"],
-                        "detail": _admission_refusal_detail(admission, observations, size_gap,
+                        "detail": _admission_refusal_detail(admission, observations, load.gap,
                                                             strict_fit)}
         result = _ollama.change_residency(name, keep_alive, resident=True,
                                           num_ctx=num_ctx, timeout=timeout)
-        result.update(fit_inputs, keep_alive=keep_alive, kv_cache_mb=kv_mb)
+        result.update(fit_inputs, keep_alive=keep_alive, kv_cache_mb=load.kv_mb)
         result["observations"] = {**observations, **result.get("observations", {})}
         if admission is not None:
             # The transport's reason (load_timeout, ...) describes the outcome;
@@ -790,11 +677,11 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
             result.update(admission)
             result["reason"] = transport_reason or admission["reason"]
             result["size_verified"] = admission["reason"] == "fits"
-            if kv_mb is not None:
-                result["detail"] += (f"; KV cache estimate {kv_mb} MB for num_ctx={num_ctx} "
+            if load.kv_mb is not None:
+                result["detail"] += (f"; KV cache estimate {load.kv_mb} MB for num_ctx={num_ctx} "
                                      f"(f16, {num_parallel} slot(s)) is not verified")
-            elif num_ctx is not None and size_gap is not None:
-                result["detail"] += f"; size not estimated ({size_gap})"
+            elif num_ctx is not None and load.gap is not None:
+                result["detail"] += f"; size not estimated ({load.gap})"
         if result.get("partial_fit"):
             # Still "succeeded": the model is resident. A caller that treats
             # CPU spill as failure reads partial_fit and unloads.
@@ -844,42 +731,23 @@ async def warm(
 
 # ── claim tools ──────────────────────────────────────────────────────────────
 
-def _ledger_call(verb: str, fn, *args, **kwargs) -> dict:
-    """Run a ledger write with the shared failure policy in one place.
-
-    Returns ``{"result": <fn's return>}`` on success, or ``{"error": {ok:
-    false, summary}}`` on a ``LEDGER_ERRORS`` failure, so every claim tool
-    degrades identically instead of surfacing a raw traceback. A rejected
-    argument (``reserve(gb=-8)``) gets the same readable shape as a busy lock."""
-    try:
-        return {"result": fn(*args, **kwargs)}
-    except LEDGER_ERRORS as e:
-        return {"error": {"ok": False, "summary": f"{verb} failed: {e}"}}
-
-
-def _ledger_refusal(error: dict, **fields) -> dict:
-    """A ledger fault, in the one shape every claim tool reports it."""
-    return {**error, "outcome": "refused", "model": None, "reason": "ledger_error",
-            "detail": error["summary"], **fields}
-
-
-def _settled(result: dict, refusal_reason: Optional[str], **fields) -> dict:
-    """A ledger answer, succeeded or refused by its own ``ok``."""
-    ok = result["ok"]
-    return {**result, "outcome": "succeeded" if ok else "refused", "model": None,
-            "reason": None if ok else refusal_reason, "detail": None, **fields}
+def _ledger_refusal(schema: type, verb: str, exc: Exception, **fields) -> dict:
+    """A ledger fault or a rejected argument (``reserve(gb=-8)``), in the one
+    shape every claim tool reports it."""
+    text = f"{verb} failed: {exc}"
+    return _coordination_result(
+        schema, _refused(text, detail=text, reason="ledger_error", **fields))
 
 
 def _claim_impl(model: str, owner: str, purpose: str, ttl_seconds: int) -> dict:
-    outcome = _ledger_call("Claim", _claims.claim, model, owner, purpose, ttl_seconds)
-    if "error" in outcome:
-        return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None)
-    claimed = outcome["result"]
-    result = _settled({**claimed, "ok": True}, None, model=claimed["model"])
-    result["summary"] = (
-        f"Claimed '{result['model']}' for {owner} ({purpose}), expires {result['expires_at']}."
-    )
-    return result
+    try:
+        claimed = _claims.claim(model, owner, purpose, ttl_seconds)
+    except LEDGER_ERRORS as exc:
+        return _ledger_refusal(ClaimResult, "Claim", exc)
+    return _coordination_result(ClaimResult, {
+        **claimed, "ok": True,
+        "summary": f"Claimed '{claimed['model']}' for {owner} ({purpose}), "
+                   f"expires {claimed['expires_at']}."})
 
 
 @mcp.tool()
@@ -896,16 +764,15 @@ async def claim(model: str, owner: str, purpose: str, ttl_seconds: int = 3600) -
 
 def _reserve_impl(gb: float, owner: str, purpose: str, ttl_seconds: int,
                   pid: Optional[int]) -> dict:
-    outcome = _ledger_call("Reserve", _claims.reserve, gb, owner, purpose, ttl_seconds, pid=pid)
-    if "error" in outcome:
-        return _ledger_refusal(outcome["error"], claim_id=None, expires_at=None, gb=None)
-    result = _settled({**outcome["result"], "ok": True}, None, gb=gb)
-    result["summary"] = (
-        f"Reserved {gb} GB for {owner} ({purpose}), expires "
-        f"{result['expires_at']}. Other sessions' warm() calls will be refused "
-        "when this reservation leaves no headroom."
-    )
-    return result
+    try:
+        reserved = _claims.reserve(gb, owner, purpose, ttl_seconds, pid=pid)
+    except LEDGER_ERRORS as exc:
+        return _ledger_refusal(ReserveResult, "Reserve", exc)
+    return _coordination_result(ReserveResult, {
+        **reserved, "ok": True, "gb": gb,
+        "summary": f"Reserved {gb} GB for {owner} ({purpose}), expires "
+                   f"{reserved['expires_at']}. Other sessions' warm() calls will be refused "
+                   "when this reservation leaves no headroom."})
 
 
 @mcp.tool()
@@ -925,17 +792,15 @@ async def reserve(gb: float, owner: str, purpose: str, ttl_seconds: int = 3600,
 
 
 def _renew_impl(claim_id: str, ttl_seconds: Optional[int]) -> dict:
-    outcome = _ledger_call("Renew", _claims.renew, claim_id, ttl_seconds)
-    if "error" in outcome:
-        return _ledger_refusal(outcome["error"], claim_id=claim_id, expires_at=None)
-    renewed = outcome["result"]
-    result = _settled(renewed, "claim_not_active", claim_id=claim_id,
-                      expires_at=renewed.get("expires_at"))
-    result["summary"] = (
-        f"Renewed, expires {result['expires_at']}." if result["ok"]
-        else "No such claim (already expired or released?)."
-    )
-    return result
+    try:
+        renewed = _claims.renew(claim_id, ttl_seconds)
+    except LEDGER_ERRORS as exc:
+        return _ledger_refusal(RenewResult, "Renew", exc, claim_id=claim_id)
+    ok = renewed["ok"]
+    return _coordination_result(RenewResult, {
+        **renewed, "claim_id": claim_id, "reason": None if ok else "claim_not_active",
+        "summary": f"Renewed, expires {renewed['expires_at']}." if ok
+                   else "No such claim (already expired or released?)."})
 
 
 @mcp.tool()
@@ -945,12 +810,13 @@ async def renew(claim_id: str, ttl_seconds: Optional[int] = None) -> RenewResult
 
 
 def _release_impl(claim_id: str) -> dict:
-    outcome = _ledger_call("Release", _claims.release, claim_id)
-    if "error" in outcome:
-        return _ledger_refusal(outcome["error"], claim_id=claim_id)
-    result = _settled(outcome["result"], "claim_not_found", claim_id=claim_id)
-    result["summary"] = "Released." if result["ok"] else "No such claim."
-    return result
+    try:
+        ok = _claims.release(claim_id)["ok"]
+    except LEDGER_ERRORS as exc:
+        return _ledger_refusal(ReleaseResult, "Release", exc, claim_id=claim_id)
+    return _coordination_result(ReleaseResult, {
+        "ok": ok, "claim_id": claim_id, "reason": None if ok else "claim_not_found",
+        "summary": "Released." if ok else "No such claim."})
 
 
 @mcp.tool()
@@ -960,10 +826,10 @@ async def release(claim_id: str) -> ReleaseResult:
 
 
 def _list_claims_impl(model: Optional[str]) -> dict:
-    outcome = _ledger_call("List claims", _claims.list_coordination, model)
-    if "error" in outcome:
-        return _refused(outcome["error"]["summary"], claims=[], operations=[])
-    state = outcome["result"]
+    try:
+        state = _claims.list_coordination(model)
+    except LEDGER_ERRORS as exc:
+        return _refused(f"List claims failed: {exc}", claims=[], operations=[])
     return {"ok": True, "outcome": "succeeded", **state,
             "summary": f"{len(state['claims'])} active claim(s), "
                        f"{len(state['operations'])} pending operation(s)."}
@@ -997,7 +863,7 @@ async def advise() -> dict:
 
 def _history_impl(model, type_, limit, since) -> dict:
     try:
-        if not (is_count(limit) and 1 <= limit <= 5000):
+        if not 1 <= limit <= 5000:
             raise ValueError("limit must be between 1 and 5000")
         model = canonical_model(model) if model is not None else None
         events = _audit.read_events(model=model, type=type_, limit=limit,
@@ -1018,7 +884,7 @@ async def history(model: str | None = None, type: str | None = None,
 
 
 def _trend_impl(hours: float) -> dict:
-    if not (is_finite_number(hours) and 0 < hours <= 876000):
+    if not 0 < hours <= 876000:     # false for NaN too
         return _refused("hours must be positive, finite, and at most 876000")
     since = iso(utc_now() - timedelta(hours=hours))
     rows = _audit.read_events(type="sample", limit=None, since=since,

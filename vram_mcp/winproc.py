@@ -1,15 +1,17 @@
 """Windows process names and command lines, read directly through ctypes.
 
 A ``Get-CimInstance Win32_Process`` query cost 1.6-3 s per status call, most of
-it PowerShell starting (#31). One Toolhelp snapshot names every process in
-~40 ms, and each command line is one ``NtQueryInformationProcess`` call.
+it PowerShell starting (#31), and a Toolhelp snapshot costs ~40 ms because it
+collects every process on the host. Naming one PID takes microseconds and needs
+no access to the process; each command line is one ``NtQueryInformationProcess``
+call.
 
-Both need only ``PROCESS_QUERY_LIMITED_INFORMATION``, so a non-elevated server
-reads its own user's processes, Ollama's runners among them. Where Windows
-denies even that, such as for ``dwm.exe``, the name still comes from the
-snapshot and the command line is None. On the validated machine (RTX 3090
-host, non-elevated) CIM named every GPU process this named, and the only one
-without a command line, ``dwm.exe``, had none from CIM either.
+A command line needs ``PROCESS_QUERY_LIMITED_INFORMATION``, so a non-elevated
+server reads its own user's processes, Ollama's runners among them. Where
+Windows denies even that, such as for ``dwm.exe``, the process keeps its name
+and the command line is None. On the validated machine (RTX 3090 host,
+non-elevated) CIM named every GPU process this named, and the only one without
+a command line, ``dwm.exe``, had none from CIM either.
 
 Windows is reached on first use, so this module imports everywhere.
 """
@@ -17,22 +19,15 @@ Windows is reached on first use, so this module imports everywhere.
 from __future__ import annotations
 
 import ctypes
+import functools
 from typing import Optional
 
-_TH32CS_SNAPPROCESS = 0x2
-_INVALID_HANDLE = ctypes.c_void_p(-1).value
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_COMMAND_LINE_INFORMATION = 60   # PROCESSINFOCLASS, Windows 8.1+
-_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
-_ERROR_NO_MORE_FILES = 18
-
-
-class _ProcessEntry(ctypes.Structure):      # PROCESSENTRY32W
-    _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
-                ("th32ProcessID", ctypes.c_uint32), ("th32DefaultHeapID", ctypes.c_size_t),
-                ("th32ModuleID", ctypes.c_uint32), ("cntThreads", ctypes.c_uint32),
-                ("th32ParentProcessID", ctypes.c_uint32), ("pcPriClassBase", ctypes.c_int32),
-                ("dwFlags", ctypes.c_uint32), ("szExeFile", ctypes.c_wchar * 260)]
+_SYSTEM_PROCESS_ID_INFORMATION = 88      # SYSTEM_INFORMATION_CLASS, as psutil uses it
+_SYSTEM_PID = 4
+_MAX_STRING_BYTES = 0xFFFE               # a UNICODE_STRING's Length is 16 bits, and even
+_MAX_PIDS = 0x10000
 
 
 class _UnicodeString(ctypes.Structure):     # UNICODE_STRING
@@ -40,54 +35,65 @@ class _UnicodeString(ctypes.Structure):     # UNICODE_STRING
                 ("Buffer", ctypes.c_void_p)]
 
 
-_kernel32 = None
-_ntdll = None
+class _ProcessImage(ctypes.Structure):      # SYSTEM_PROCESS_ID_INFORMATION
+    _fields_ = [("ProcessId", ctypes.c_void_p), ("ImageName", _UnicodeString)]
 
 
-def _bind():
-    """Load and type the two libraries once; OSError where they are absent."""
-    global _kernel32, _ntdll
-    if _kernel32 is None:
-        try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            ntdll = ctypes.WinDLL("ntdll")
-        except (AttributeError, OSError) as exc:   # AttributeError: not Windows
-            raise OSError(f"Windows process APIs are unavailable: {exc}") from exc
-        entry = ctypes.POINTER(_ProcessEntry)
-        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, entry]
-        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, entry]
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        ntdll.NtQueryInformationProcess.restype = ctypes.c_uint32
-        ntdll.NtQueryInformationProcess.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32)]
-        _kernel32, _ntdll = kernel32, ntdll
-    return _kernel32, _ntdll
-
-
-def process_names() -> dict[int, str]:
-    """Every running process's image name, such as ``"ollama.exe"``, by PID."""
-    kernel32, _ = _bind()
-    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-    if snapshot in (None, _INVALID_HANDLE):
-        raise OSError(f"CreateToolhelp32Snapshot failed: error {ctypes.get_last_error()}")
+@functools.cache
+def library(name: str, **options):
+    """One handle per DLL for the process. Each ``WinDLL`` builds its own
+    function-pointer class and cyclic cache, so loading per call, as the
+    once-a-second paging sampler would, leaves garbage every second.
+    A failed load raises OSError and is not cached."""
     try:
-        entry = _ProcessEntry(dwSize=ctypes.sizeof(_ProcessEntry))
-        names = {}
-        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-        while found:
-            names[entry.th32ProcessID] = entry.szExeFile
-            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        error = ctypes.get_last_error()
-        if error != _ERROR_NO_MORE_FILES:
-            raise OSError(f"Process32NextW stopped early: error {error}")
-        return names
-    finally:
-        kernel32.CloseHandle(snapshot)
+        return ctypes.WinDLL(name, **options)
+    except (AttributeError, OSError) as exc:   # AttributeError: not Windows
+        raise OSError(f"{name} is unavailable: {exc}") from exc
+
+
+@functools.cache
+def _bind():
+    """The two libraries, typed once; OSError where they are absent."""
+    kernel32 = library("kernel32", use_last_error=True)
+    ntdll = library("ntdll")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.K32EnumProcesses.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_uint32
+    ntdll.NtQueryInformationProcess.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    ntdll.NtQuerySystemInformation.restype = ctypes.c_uint32
+    ntdll.NtQuerySystemInformation.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    return kernel32, ntdll
+
+
+def process_names(wanted=None) -> dict[int, str]:
+    """Running processes' image names, such as ``"ollama.exe"``, by PID: only
+    those in ``wanted``, if given. One that Windows leaves unnamed is absent."""
+    kernel32, ntdll = _bind()
+    pids, used = (ctypes.c_uint32 * _MAX_PIDS)(), ctypes.c_uint32(0)
+    if not kernel32.K32EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(used)):
+        raise OSError(f"EnumProcesses failed: error {ctypes.get_last_error()}")
+    if used.value == ctypes.sizeof(pids):
+        raise OSError("EnumProcesses filled its buffer, so its list may be incomplete")
+    buffer = ctypes.create_string_buffer(_MAX_STRING_BYTES)
+    names = {}
+    # Windows still names a PID that has exited, so only running ones are asked for.
+    for pid in pids[:used.value // ctypes.sizeof(ctypes.c_uint32)]:
+        if wanted is not None and pid not in wanted:
+            continue
+        query = _ProcessImage(
+            pid, _UnicodeString(0, _MAX_STRING_BYTES, ctypes.addressof(buffer)))
+        if ntdll.NtQuerySystemInformation(
+                _SYSTEM_PROCESS_ID_INFORMATION, ctypes.byref(query), ctypes.sizeof(query), None):
+            continue
+        path = ctypes.string_at(buffer, query.ImageName.Length).decode("utf-16-le", "replace")
+        name = path.rpartition("\\")[2] or ("System" if pid == _SYSTEM_PID else None)
+        if name:
+            names[pid] = name
+    return names
 
 
 def command_line(pid: int) -> Optional[str]:
@@ -97,19 +103,11 @@ def command_line(pid: int) -> Optional[str]:
     if not process:
         return None
     try:
-        size = ctypes.c_uint32(0)
-        status = ntdll.NtQueryInformationProcess(
-            process, _PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(size))
-        if status != _STATUS_INFO_LENGTH_MISMATCH or not size.value:
-            return None
-        for _ in range(3):      # the command line can grow between calls
-            buffer = ctypes.create_string_buffer(size.value)
-            status = ntdll.NtQueryInformationProcess(
+        # Room for the longest string there is, so one call always suffices.
+        buffer = ctypes.create_string_buffer(ctypes.sizeof(_UnicodeString) + _MAX_STRING_BYTES)
+        if ntdll.NtQueryInformationProcess(
                 process, _PROCESS_COMMAND_LINE_INFORMATION, buffer, len(buffer),
-                ctypes.byref(size))
-            if status != _STATUS_INFO_LENGTH_MISMATCH or not size.value:
-                break
-        if status:
+                ctypes.byref(ctypes.c_uint32(0))):
             return None
         text = _UnicodeString.from_buffer(buffer)
         base = ctypes.addressof(buffer)

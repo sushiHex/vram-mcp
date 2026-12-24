@@ -441,28 +441,22 @@ def test_malformed_active_claim_still_blocks_and_is_visible(tmp_path):
 def test_pending_operation_refuses_claim_and_same_model_force_operation(tmp_path):
     path = tmp_path / "claims.json"
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=lambda: _T0)
-    try:
-        with pytest.raises(ValueError, match="operation pending"):
-            claims.claim("model", "owner", "purpose", path=path, now_fn=lambda: _T0)
-        refused = claims.begin_operation("model", "unload", force=True, path=path, now_fn=lambda: _T0)
-        assert refused["reason"] == "operation_pending"
-    finally:
-        assert claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)["ok"]
+    with pytest.raises(ValueError, match="operation pending"):
+        claims.claim("model", "owner", "purpose", path=path, now_fn=lambda: _T0)
+    refused = claims.begin_operation("model", "unload", force=True, path=path, now_fn=lambda: _T0)
+    assert refused["reason"] == "operation_pending"
+    assert claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)["ok"]
 
 
 def test_live_operation_owner_prevents_expired_lease_from_admitting_race(tmp_path):
     path = tmp_path / "claims.json"
     clock = _Clock(_T0)
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
-    try:
-        clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
-        refused = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
-        assert refused["reason"] == "operation_pending"
-    finally:
-        claims.finish_operation(started["operation_id"], path=path, now_fn=clock)
-    next_started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
-    assert next_started["ok"]
-    claims.finish_operation(next_started["operation_id"], path=path, now_fn=clock)
+    clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
+    refused = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
+    assert refused["reason"] == "operation_pending"
+    claims.finish_operation(started["operation_id"], path=path, now_fn=clock)
+    assert claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)["ok"]
 
 
 def test_uncertain_operation_releases_owner_lock_but_renews_durable_grace(tmp_path):
@@ -476,9 +470,7 @@ def test_uncertain_operation_releases_owner_lock_but_renews_durable_grace(tmp_pa
     refused = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     assert refused["reason"] == "operation_pending"
     clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
-    next_started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
-    assert next_started["ok"]
-    claims.finish_operation(next_started["operation_id"], path=path, now_fn=clock)
+    assert claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)["ok"]
 
 
 @pytest.mark.parametrize("operation", ["bad", {"operation_id": "op"},
@@ -531,6 +523,17 @@ def test_foreign_operation_survives_a_load_mutate_save_cycle(tmp_path):
     assert recorded_ops[0] == _FOREIGN_OPERATION      # byte-for-byte, fields included
 
 
+def test_an_operation_on_a_name_with_no_utf8_form_blocks_nothing(tmp_path):
+    """A lone surrogate is legal JSON, but its model has no lock file, so such a
+    record once made every ledger write raise after its lease lapsed."""
+    p = tmp_path / "claims.json"
+    p.write_text(json.dumps({"claims": [], "operations": [{
+        "operation_id": "op", "model": "\ud800", "kind": "warm", "started_at": "2020-01-01T00:00:00Z",
+        "expires_at": "2020-01-01T00:02:00Z"}]}), encoding="utf-8")
+    assert claims.claim("m", "me", "why", path=p)["model"] == "m:latest"
+    assert claims.list_coordination(path=p)["operations"] == []
+
+
 def test_foreign_operation_still_blocks_its_model(tmp_path):
     path = _ledger_with_foreign_operation(tmp_path / "claims.json")
     refused = claims.begin_operation("model:latest", "unload", force=True,
@@ -561,10 +564,8 @@ def test_foreign_operation_lease_still_expires(tmp_path):
     path = _ledger_with_foreign_operation(tmp_path / "claims.json")
     later = datetime(2026, 7, 13, 19, 0, 1, tzinfo=timezone.utc)
     assert claims.list_coordination(path=path, now_fn=lambda: later)["operations"] == []
-    started = claims.begin_operation("model:latest", "unload", force=True,
-                                     path=path, now_fn=lambda: later)
-    assert started["ok"] is True
-    claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: later)
+    assert claims.begin_operation("model:latest", "unload", force=True,
+                                  path=path, now_fn=lambda: later)["ok"] is True
 
 
 @pytest.mark.parametrize("operation", [
@@ -587,57 +588,41 @@ def test_operation_without_identity_or_lease_is_still_discarded(tmp_path, operat
 
 def test_warm_operations_serialize_capacity_admission_by_scope(tmp_path):
     path = tmp_path / "claims.json"
-    first = claims.begin_operation("one", "warm", force=True, path=path, now_fn=lambda: _T0)
-    try:
-        refused = claims.begin_operation("two", "warm", force=True, path=path, now_fn=lambda: _T0)
-        assert refused["reason"] == "capacity_pending"
-        allowed = claims.begin_operation("two", "warm", force=True, path=path,
-                                         now_fn=lambda: _T0, scope="gpu:index=1")
-        assert allowed["ok"]
-        claims.finish_operation(allowed["operation_id"], path=path, now_fn=lambda: _T0)
-    finally:
-        claims.finish_operation(first["operation_id"], path=path, now_fn=lambda: _T0)
+    claims.begin_operation("one", "warm", force=True, path=path, now_fn=lambda: _T0)
+    refused = claims.begin_operation("two", "warm", force=True, path=path, now_fn=lambda: _T0)
+    assert refused["reason"] == "capacity_pending"
+    assert claims.begin_operation("two", "warm", force=True, path=path,
+                                  now_fn=lambda: _T0, scope="gpu:index=1")["ok"]
 
 
-def test_an_operation_lease_can_cover_a_longer_request(tmp_path):
+@pytest.mark.parametrize("timeout, until", [
+    (0.5, "2026-07-13T18:02:00Z"), (110, "2026-07-13T18:02:00Z"),
+    (600, "2026-07-13T18:10:10Z"), (1799.5, "2026-07-13T18:30:10Z"),
+])
+def test_an_operation_lease_outlasts_its_request(tmp_path, timeout, until):
     path = tmp_path / "claims.json"
     started = claims.begin_operation("model", "warm", force=True, path=path,
-                                     now_fn=lambda: _T0, lease_seconds=610)
-    try:
-        assert started["expires_at"] == "2026-07-13T18:10:10Z"
-        view = claims.list_coordination(path=path, now_fn=lambda: _T0)["operations"][0]
-        assert view["pending_until"] == "2026-07-13T18:10:10Z"
-    finally:
-        claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)
-
-
-@pytest.mark.parametrize("lease", [0, -1, 1.5, True, "60"])
-def test_an_invalid_operation_lease_is_rejected(tmp_path, lease):
-    with pytest.raises(ValueError):
-        claims.begin_operation("model", "warm", force=True, path=tmp_path / "claims.json",
-                               now_fn=lambda: _T0, lease_seconds=lease)
+                                     now_fn=lambda: _T0, request_timeout=timeout)
+    assert started["expires_at"] == until
+    view = claims.list_coordination(path=path, now_fn=lambda: _T0)["operations"][0]
+    assert view["pending_until"] == until
 
 
 def test_live_aged_warm_owner_still_blocks_same_scope_admission(tmp_path):
     path = tmp_path / "claims.json"
     clock = _Clock(_T0)
-    first = claims.begin_operation("one", "warm", force=True, path=path, now_fn=clock)
-    try:
-        clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
-        refused = claims.begin_operation("two", "warm", force=True, path=path, now_fn=clock)
-        assert refused["reason"] == "capacity_pending"
-    finally:
-        claims.finish_operation(first["operation_id"], path=path, now_fn=clock)
+    claims.begin_operation("one", "warm", force=True, path=path, now_fn=clock)
+    clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
+    refused = claims.begin_operation("two", "warm", force=True, path=path, now_fn=clock)
+    assert refused["reason"] == "capacity_pending"
 
 
 def test_reservation_waits_for_any_warm_admission_to_resolve(tmp_path):
     path = tmp_path / "claims.json"
     started = claims.begin_operation("model", "warm", force=True, path=path, now_fn=lambda: _T0)
-    try:
-        with pytest.raises(ValueError, match="warm admission pending"):
-            claims.reserve(8, "owner", "purpose", path=path, now_fn=lambda: _T0)
-    finally:
-        claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)
+    with pytest.raises(ValueError, match="warm admission pending"):
+        claims.reserve(8, "owner", "purpose", path=path, now_fn=lambda: _T0)
+    claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)
     assert claims.reserve(8, "owner", "purpose", path=path, now_fn=lambda: _T0)["claim_id"]
 
 
@@ -649,24 +634,21 @@ def test_list_coordination_returns_filtered_claims_and_operations(tmp_path):
         "llama3:latest", "unload", force=True, scope="gpu:index=1",
         path=path, now_fn=lambda: _T0,
     )
-    try:
-        state = claims.list_coordination(path=path, now_fn=lambda: _T0)
-        assert len(state["claims"]) == 2
-        assert len(state["operations"]) == 1
-        operation = state["operations"][0]
-        assert operation["operation_id"] == started["operation_id"]
-        assert operation["model"] == "llama3:latest"
-        assert operation["scope"] == "gpu:index=1"
-        assert operation["lifecycle"] == "in_flight"
-        assert operation["outcome"] is None
-        assert operation["retry_count"] == 0
-        assert operation["retry_after"] is None
+    state = claims.list_coordination(path=path, now_fn=lambda: _T0)
+    assert len(state["claims"]) == 2
+    assert len(state["operations"]) == 1
+    operation = state["operations"][0]
+    assert operation["operation_id"] == started["operation_id"]
+    assert operation["model"] == "llama3:latest"
+    assert operation["scope"] == "gpu:index=1"
+    assert operation["lifecycle"] == "in_flight"
+    assert operation["outcome"] is None
+    assert operation["retry_count"] == 0
+    assert operation["retry_after"] is None
 
-        filtered = claims.list_coordination("LLAMA3", path=path, now_fn=lambda: _T0)
-        assert [entry["model"] for entry in filtered["claims"]] == ["llama3:latest"]
-        assert [entry["model"] for entry in filtered["operations"]] == ["llama3:latest"]
-    finally:
-        claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)
+    filtered = claims.list_coordination("LLAMA3", path=path, now_fn=lambda: _T0)
+    assert [entry["model"] for entry in filtered["claims"]] == ["llama3:latest"]
+    assert [entry["model"] for entry in filtered["operations"]] == ["llama3:latest"]
 
 
 def test_list_coordination_reports_unknown_until_refreshed_expiry(tmp_path):
@@ -714,12 +696,9 @@ def test_retry_count_survives_expiry_and_list_pruning(tmp_path):
     # A polling read may prune the old unknown record before the retry starts.
     assert claims.list_coordination(path=path, now_fn=clock)["operations"] == []
     second = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
-    try:
-        assert second["ok"] is True
-        ledger = on_disk(path)
-        assert ledger["operations"][0]["retry_count"] == 1
-    finally:
-        claims.finish_operation(second["operation_id"], path=path, now_fn=clock)
+    assert second["ok"] is True
+    ledger = on_disk(path)
+    assert ledger["operations"][0]["retry_count"] == 1
 
 
 # ── retry memory ─────────────────────────────────────────────────────────────
@@ -825,15 +804,11 @@ def test_a_refusal_still_reports_a_displaced_lock(tmp_path, monkeypatch, kind, r
     """Pruning can write before the refusal, so the lock's exit check must
     still run; an ordinary refusal must not stand in for displacement."""
     path = tmp_path / "claims.json"
-    started = claims.begin_operation("model", kind, force=True, path=path, now_fn=lambda: _T0)
+    claims.begin_operation("model", kind, force=True, path=path, now_fn=lambda: _T0)
     answers = iter([True, False])           # governs on entry, displaced by exit
     monkeypatch.setattr(_util, "_governs", lambda fd, lock_path: next(answers))
-    try:
-        with pytest.raises(_util.LockDisplacedError):
-            refused_call(path)
-    finally:
-        monkeypatch.undo()
-        claims.finish_operation(started["operation_id"], path=path, now_fn=lambda: _T0)
+    with pytest.raises(_util.LockDisplacedError):
+        refused_call(path)
 
 
 def test_a_refusal_records_the_abandonment_it_noticed(tmp_path):
@@ -1028,3 +1003,18 @@ def test_concurrent_writers_lose_no_update(tmp_path):
     assert len({r["claim_id"] for r in recorded}) == len(recorded) == len(owners) * per_writer
     assert {(r["owner"], r["model"]) for r in recorded} == {
         (owner, f"model-{i}:latest") for owner in owners for i in range(per_writer)}
+
+
+def test_a_lock_error_other_than_contention_closes_the_file(tmp_path, monkeypatch):
+    opened, closed = [], []
+    real_close = claims.os.close
+
+    def failing(fd):
+        opened.append(fd)
+        raise OSError("no locks available")
+
+    monkeypatch.setattr(claims, "_try_lock", failing)
+    monkeypatch.setattr(claims.os, "close", lambda fd: closed.append(fd) or real_close(fd))
+    with pytest.raises(OSError, match="no locks available"):
+        claims._try_operation_lock(tmp_path / "claims.json", "m:latest")
+    assert opened and opened == closed
