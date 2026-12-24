@@ -354,3 +354,18 @@ def test_observation_metadata_includes_gaps_only_when_present():
     assert "gaps" not in Observation([], "x").metadata()
     assert "gaps" not in Observation([], "x", gaps={}).metadata()
     assert Observation([], "x", gaps={"a": "why"}).metadata()["gaps"] == {"a": "why"}
+
+
+def test_posix_names_are_restored_where_linux_cut_them(monkeypatch):
+    """Linux keeps 15 characters of a name, so ``ollama_llama_server`` was never
+    recognised as a model runner."""
+    monkeypatch.setattr(procinfo, "run_capture", lambda cmd, timeout: (
+        "  PID COMMAND         COMMAND\n"
+        "    5 ollama_llama_se /tmp/runners/ollama_llama_server --port 1\n"
+        "    6 python          python train.py\n"
+        "    7 a_renamed_threa /usr/bin/python3 worker.py\n"
+        "    8 exactly15charss\n"))
+    names = procinfo.posix_name_reader([5, 6, 7, 8])
+    assert {pid: row["name"] for pid, row in names.items()} == {
+        5: "ollama_llama_server", 6: "python", 7: "a_renamed_threa"}
+    assert names[5]["cmdline"] == "/tmp/runners/ollama_llama_server --port 1"

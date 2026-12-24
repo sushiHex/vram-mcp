@@ -39,6 +39,15 @@ def windows_name_reader(pids) -> dict:
 _PS_NAME = re.compile(r"^\s*(\d+)\s+(\S+)\s+(.*)$")
 
 
+_COMM_CHARS = 15      # Linux cuts a process name to this
+
+
+def _full_name(comm: str, args: str) -> str:
+    """``comm``, or the program it was cut from where ``args`` shows it."""
+    program = args.split(None, 1)[0].rpartition("/")[2] if args else ""
+    return program if len(comm) == _COMM_CHARS and program.startswith(comm) else comm
+
+
 def posix_name_reader(pids, timeout: int = 5) -> dict:
     """``{pid: {"name","cmdline"}}`` via ``ps`` for the given pids (POSIX)."""
     wanted = set(pids)
@@ -54,7 +63,8 @@ def posix_name_reader(pids, timeout: int = 5) -> dict:
             continue
         pid = int(m.group(1))
         if pid in wanted:
-            names[pid] = {"name": m.group(2), "cmdline": m.group(3).strip()}
+            args = m.group(3).strip()
+            names[pid] = {"name": _full_name(m.group(2), args), "cmdline": args}
     return names
 
 
