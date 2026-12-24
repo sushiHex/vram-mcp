@@ -172,9 +172,11 @@ def _try_operation_lock(path: Path, model: str) -> int | None:
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     try:
         _try_lock(fd)
-    except BlockingIOError:
+    except BaseException as exc:
         os.close(fd)
-        return None
+        if isinstance(exc, BlockingIOError):
+            return None
+        raise
     return fd
 
 

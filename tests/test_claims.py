@@ -1003,3 +1003,18 @@ def test_concurrent_writers_lose_no_update(tmp_path):
     assert len({r["claim_id"] for r in recorded}) == len(recorded) == len(owners) * per_writer
     assert {(r["owner"], r["model"]) for r in recorded} == {
         (owner, f"model-{i}:latest") for owner in owners for i in range(per_writer)}
+
+
+def test_a_lock_error_other_than_contention_closes_the_file(tmp_path, monkeypatch):
+    opened, closed = [], []
+    real_close = claims.os.close
+
+    def failing(fd):
+        opened.append(fd)
+        raise OSError("no locks available")
+
+    monkeypatch.setattr(claims, "_try_lock", failing)
+    monkeypatch.setattr(claims.os, "close", lambda fd: closed.append(fd) or real_close(fd))
+    with pytest.raises(OSError, match="no locks available"):
+        claims._try_operation_lock(tmp_path / "claims.json", "m:latest")
+    assert opened and opened == closed
