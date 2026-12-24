@@ -12,9 +12,13 @@ def is_count(value) -> bool:
 
 
 def is_finite_number(value) -> bool:
-    """A real int or float that is neither a bool, NaN nor infinite."""
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    """A real int or float that is neither a bool, NaN, infinite, nor an int
+    beyond any float."""
+    try:
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value))
+    except OverflowError:
+        return False
 
 
 def is_nonblank(value) -> bool:

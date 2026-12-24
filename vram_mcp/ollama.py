@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Optional
 
@@ -12,7 +13,12 @@ from .observations import Observation
 from .models import canonical_model
 from .validation import is_count, is_nonblank
 
+DEFAULT_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_RESIDENCY_TIMEOUT = 110
+
 _UNAVAILABLE = "Ollama unavailable or invalid response"
+_LOOPBACK = re.compile(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", re.IGNORECASE)
+_LOOPBACK_CONNECT_SECONDS = 0.5
 
 
 def _offload(row: Optional[dict]) -> dict:
@@ -40,18 +46,22 @@ class OllamaClient:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:11434",
+        base_url: str = DEFAULT_BASE_URL,
         session: Optional[requests.Session] = None,
         timeout: int = 10,
-        residency_timeout: int = 110,
+        residency_timeout: int = DEFAULT_RESIDENCY_TIMEOUT,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.session = session or requests.Session()
+        # Windows retries a refused connection for 2 s, so a status call would
+        # wait that long whenever Ollama is not running. Loopback answers at once.
+        self.connect_timeout = (min(timeout, _LOOPBACK_CONNECT_SECONDS)
+                                if _LOOPBACK.match(self.base_url) else timeout)
         self.timeout = timeout
         # Ollama cancels a load when its client disconnects, so a request that
         # changes residency must outwait a slow load rather than abort it. The
         # default ends inside the 120 s operation lease; a longer per-request
-        # timeout gets a lease that outlasts it (server._lease_for). Connecting
+        # timeout gets a lease that outlasts it (claims.begin_operation). Connecting
         # keeps the short timeout: an unreachable Ollama should fail fast.
         self.residency_timeout = residency_timeout
 
@@ -67,11 +77,12 @@ class OllamaClient:
         and undecodable body all collapse to ``None``) instead of each method
         inventing its own idea of "Ollama is down".
         """
+        timeout = (self.connect_timeout, self.timeout)
         try:
             if body is None:
-                resp = self.session.get(self._url(path), timeout=self.timeout)
+                resp = self.session.get(self._url(path), timeout=timeout)
             else:
-                resp = self.session.post(self._url(path), json=body, timeout=self.timeout)
+                resp = self.session.post(self._url(path), json=body, timeout=timeout)
             resp.raise_for_status()
             return resp.json()
         except (requests.RequestException, ValueError):
@@ -79,15 +90,6 @@ class OllamaClient:
 
     def _observed(self, path: str, data=None, error: Optional[str] = None) -> Observation:
         return Observation(data, f"ollama:{path}", error=error, scope=self.base_url)
-
-    def ps(self) -> list[dict]:
-        """Return the list of currently loaded models (``/api/ps``).
-
-        Each model has at least ``name``, ``size`` (bytes), ``size_vram``
-        (bytes) and ``expires_at``. Returns ``[]`` on any transport error.
-        """
-        models = self._models("/api/ps")
-        return models if models is not None else []
 
     def _models(self, path: str) -> Optional[list]:
         """The ``models`` list an endpoint returned, or ``None``."""
@@ -137,8 +139,7 @@ class OllamaClient:
 
     def change_residency(self, model: str, keep_alive, *, resident: bool,
                          num_ctx: Optional[int] = None, timeout=None,
-                         attempts: int = 3, sleep=time.sleep, clock=time.monotonic,
-                         wall=utc_now) -> dict:
+                         sleep=time.sleep, clock=time.monotonic, wall=utc_now) -> dict:
         """Send once; reconcile with bounded reads, never blindly retry a POST.
 
         A timeout may have changed the server. For warm, residency alone cannot
@@ -152,8 +153,7 @@ class OllamaClient:
         model = canonical_model(model)
         read_timeout = self.residency_timeout if timeout is None else timeout
         acknowledged = False
-        error = None
-        reason = None
+        error = reason = None
         payload = {"model": model, "prompt": "",
                    "keep_alive": -1 if keep_alive == "-1" else keep_alive, "stream": False}
         if num_ctx is not None:
@@ -162,7 +162,7 @@ class OllamaClient:
         response = exception = None
         try:
             response = self.session.post(self._url("/api/generate"), json=payload,
-                                         timeout=(self.timeout, read_timeout))
+                                         timeout=(self.connect_timeout, read_timeout))
         except requests.RequestException as exc:
             exception = type(exc).__name__
         # The request alone: not parsing, not the reconciliation reads below.
@@ -188,31 +188,23 @@ class OllamaClient:
             error = f"Ollama returned HTTP {response.status_code}"
         else:
             try:
-                payload = response.json()
+                reply = response.json()
             except ValueError:
-                payload = None
-            acknowledged = isinstance(payload, dict) and payload.get("done") is True and not payload.get("error")
+                reply = None
+            acknowledged = isinstance(reply, dict) and reply.get("done") is True and not reply.get("error")
             if not acknowledged:
                 error = "Ollama did not return a valid completion acknowledgement"
-        reading = None
-        observed_resident = None
-        row = None
-        for attempt in range(attempts):
+        for attempt in range(3):
             if attempt:
                 sleep(0.2)
             reading = self.observe_loaded()
+            # observe_loaded already canonicalised every name.
+            row = next((r for r in reading.data or () if r["name"] == model), None)
             # Only the final reading may describe residency and the offload.
-            row = observed_resident = None
-            if reading.known:
-                # observe_loaded already canonicalised every name.
-                row = next((r for r in reading.data if r["name"] == model), None)
-                observed_resident = row is not None
-                if observed_resident == resident and (acknowledged or not resident):
-                    return {"ok": True, "outcome": "succeeded", "model": model,
-                            "resident": observed_resident, "observations": {"ollama": reading.metadata()},
-                            **timing, **_offload(row),
-                            "detail": "Residency verified after request"}
-        return {"ok": False, "outcome": "unknown", "model": model, "reason": reason,
-                "resident": observed_resident, **timing, **_offload(row),
-                "observations": {"ollama": reading.metadata()} if reading else {},
+            seen = {"model": model, "resident": row is not None if reading.known else None,
+                    "observations": {"ollama": reading.metadata()}, **timing, **_offload(row)}
+            if seen["resident"] == resident and (acknowledged or not resident):
+                return {"ok": True, "outcome": "succeeded", **seen,
+                        "detail": "Residency verified after request"}
+        return {"ok": False, "outcome": "unknown", "reason": reason, **seen,
                 "detail": error or "Ollama acknowledged the request, but residency could not be verified"}

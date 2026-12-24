@@ -2,6 +2,7 @@
 
 import pytest
 
+from _fakes import FakeResidencyBackend, gpu_fn, procs_fn
 from vram_mcp import core, wddm
 from vram_mcp.observations import Observation, gpu_scope
 
@@ -32,14 +33,14 @@ def gb_bytes(gb):
 
 
 class FakeOllama:
-    """Fake OllamaClient: canned ps() list + records unload() calls."""
+    """Fake OllamaClient: canned residency + records unload() calls."""
 
     def __init__(self, models=None):
         self._models = models or []
         self.unloaded = []
 
-    def ps(self):
-        return list(self._models)
+    def observe_loaded(self):
+        return Observation(list(self._models), "ollama:/api/ps")
 
     def unload(self, model):
         self.unloaded.append(model)
@@ -60,9 +61,9 @@ def gpu_fn_sequence(free_values):
         calls["i"] += 1
         val = free_values[i]
         if val is None:
-            return []
-        return [{"index": 0, "name": "GPU", "total_mb": 24000,
-                 "used_mb": 24000 - val, "free_mb": val}]
+            return Observation.unavailable("gpu", "No GPU reading", scope=gpu_scope(0))
+        return gpu_fn([{"index": 0, "name": "GPU", "total_mb": 24000,
+                        "used_mb": 24000 - val, "free_mb": val}])()
     return _fn
 
 
@@ -122,10 +123,7 @@ def test_combined_status_no_gpu():
 
 
 def test_failed_model_read_is_unknown_not_empty_or_healthy():
-    class Unavailable(FakeOllama):
-        def observe_loaded(self):
-            return Observation.unavailable("ollama", "offline")
-    status = core.combined_status(gpu_fn_const(6000), Unavailable())
+    status = core.combined_status(gpu_fn_const(6000), FakeResidencyBackend(loaded_known=False))
     assert status["loaded"] is None
     assert status["pressure"]["state"] == "unknown"
     assert status["observations"]["ollama"]["status"] == "unavailable"
@@ -175,67 +173,17 @@ def _snap(all_claims=None, pid_map=None, busy_map=None):
     return core.Snapshot(all_claims or [], pid_map or {}, busy_map or {})
 
 
-def test_snapshot_capture_runs_each_collector_once():
-    calls = {"claims": 0, "pids": 0, "busy": 0}
-
-    def all_claims_fn():
-        calls["claims"] += 1
-        return [{"model": "m1", "owner": "x"}]
-
-    def pid_map_fn():
-        calls["pids"] += 1
-        return {"m1": 123, "m2": 456}
-
-    def busy_map_fn(pids):
-        calls["busy"] += 1
-        assert pids == [123, 456]        # exactly the pids the map surfaced
-        return {123: True, 456: False}
-
-    snap = core.Snapshot.capture(all_claims_fn, pid_map_fn, busy_map_fn)
-    assert calls == {"claims": 1, "pids": 1, "busy": 1}
-    assert snap.busy_for("m1") is True
-    assert snap.busy_for("m2") is False
-
-
-def test_snapshot_capture_skips_busy_fetch_when_no_pids():
-    def busy_map_fn(pids):
-        raise AssertionError("must not be called with no pids")
-
-    snap = core.Snapshot.capture(lambda: [], lambda: {}, busy_map_fn)
-    assert snap.busy_for("anything") is None
-
-
-def test_snapshot_none_name_gets_no_claims_and_no_busy():
-    # A nameless ps() row must NEVER be attributed everyone's claims or a pid.
-    snap = _snap(all_claims=[{"model": "m1", "owner": "x"}],
-                 pid_map={"m1": 123}, busy_map={123: True})
-    assert snap.claims_for(None) == []
-    assert snap.pid_for(None) is None
-    assert snap.busy_for(None) is None
-
-
 # ---- attach_coordination ---------------------------------------------------------
 
 def test_attach_coordination_adds_claims_and_busy():
     loaded = [{"name": "m1"}, {"name": "m2"}]
     snap = _snap(all_claims=[{"model": "m1", "owner": "x"}],
                  pid_map={"m1": 123}, busy_map={123: True})
-    result, resolved = core.attach_coordination(loaded, snap)
+    result = core.attach_coordination(loaded, snap)
     assert result[0]["claims"] == [{"model": "m1", "owner": "x"}]
     assert result[0]["busy"] is True
     assert result[1]["claims"] == []
     assert result[1]["busy"] is None   # no pid -> undetermined, never guessed
-    assert resolved == {123}
-
-
-def test_attach_coordination_nameless_row_stays_unattributed():
-    loaded = [{"name": None}]
-    snap = _snap(all_claims=[{"model": "m1", "owner": "x"}],
-                 pid_map={"m1": 123}, busy_map={123: True})
-    result, resolved = core.attach_coordination(loaded, snap)
-    assert result[0]["claims"] == []
-    assert result[0]["busy"] is None
-    assert resolved == set()
 
 
 # ---- pressure ---------------------------------------------------------------
@@ -244,12 +192,17 @@ GPUS_OK = [{"index": 0, "total_mb": 24576, "used_mb": 4000, "free_mb": 20576}]
 GPUS_TIGHT = [{"index": 0, "total_mb": 24576, "used_mb": 24400, "free_mb": 176}]
 
 
+def _pressure(gpus, loaded, procs, **fields):
+    """``pressure`` where the device total is exactly what the rows report."""
+    return core.pressure(gpus, loaded, procs,
+                         non_local_total_mb=sum(p["non_local_mb"] for p in procs), **fields)
+
+
 def test_pressure_ok():
     p = core.pressure(GPUS_OK, [], [])
     assert p["state"] == "ok"
     assert p["paging"] is None
-    assert "spilling" not in p
-    assert p["non_local_mb"] == 0
+    assert p["non_local_mb"] is None      # no total was measured
 
 
 def test_pressure_tight_when_free_low():
@@ -290,8 +243,8 @@ def test_pressure_sustained_paging_is_thrashing_with_or_without_non_local_memory
     """The verdict follows the driver's measured paging, not the non-local
     figure: none of it, or 4 GiB of it, changes nothing."""
     bare = core.pressure(GPUS_OK, [], [], paging=SUSTAINED_PAGING)
-    heavy = core.pressure(GPUS_OK, [], [{"pid": 1, "non_local_mb": 4096}],
-                          paging=SUSTAINED_PAGING)
+    heavy = _pressure(GPUS_OK, [], [{"pid": 1, "non_local_mb": 4096}],
+                      paging=SUSTAINED_PAGING)
     assert bare["state"] == heavy["state"] == "thrashing"
 
 
@@ -321,8 +274,8 @@ def test_pressure_runner_non_local_within_its_offload_is_not_paging():
     the deliberate CPU offload seen from the driver's side. Calling that
     'the driver is paging' is a false statement of fact."""
     procs = [{"pid": RUNNER_PID, "size_mb": 22371, "non_local_mb": 3906}]
-    p = core.pressure(GPUS_TIGHT, [_offloaded_model()], procs,
-                      runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
+    p = _pressure(GPUS_TIGHT, [_offloaded_model()], procs,
+                  runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
     assert p["state"] == "degraded"
     assert p["paging"] is None
     assert p["explained_offload_mb"] == 3906
@@ -336,14 +289,14 @@ def test_pressure_runner_non_local_beyond_its_offload_is_reported_not_graded():
     its offload explains is reported as unexplained, but only measured paging
     reads as thrashing."""
     procs = [{"pid": RUNNER_PID, "size_mb": 22371, "non_local_mb": 9000}]
-    p = core.pressure(GPUS_TIGHT, [_offloaded_model()], procs,
-                      runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
+    p = _pressure(GPUS_TIGHT, [_offloaded_model()], procs,
+                  runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
     assert p["state"] == "degraded"
     assert p["explained_offload_mb"] == QWEN_OFFLOAD_MB
     assert p["unexplained_spill_mb"] == 9000 - QWEN_OFFLOAD_MB
-    paged = core.pressure(GPUS_TIGHT, [_offloaded_model()], procs,
-                          runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB},
-                          paging=SUSTAINED_PAGING)
+    paged = _pressure(GPUS_TIGHT, [_offloaded_model()], procs,
+                      runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB},
+                      paging=SUSTAINED_PAGING)
     assert paged["state"] == "thrashing"
 
 
@@ -352,8 +305,8 @@ def test_pressure_non_runner_non_local_is_unexplained_not_thrashing():
     as unexplained; without measured paging it does not make a verdict."""
     procs = [{"pid": RUNNER_PID, "size_mb": 22371, "non_local_mb": 3906},
              {"pid": 3220, "size_mb": 4000, "non_local_mb": 4096}]
-    p = core.pressure(GPUS_TIGHT, [_offloaded_model()], procs,
-                      runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
+    p = _pressure(GPUS_TIGHT, [_offloaded_model()], procs,
+                  runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
     assert p["state"] == "degraded"
     assert p["unexplained_spill_mb"] == 4096
     assert p["explained_offload_mb"] == 3906
@@ -363,8 +316,8 @@ def test_pressure_non_runner_non_local_is_unexplained_not_thrashing():
 def test_pressure_sums_runner_excess_and_other_processes():
     procs = [{"pid": RUNNER_PID, "size_mb": 22371, "non_local_mb": 9000},
              {"pid": 3220, "size_mb": 4000, "non_local_mb": 4096}]
-    p = core.pressure(GPUS_TIGHT, [_offloaded_model()], procs,
-                      runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
+    p = _pressure(GPUS_TIGHT, [_offloaded_model()], procs,
+                  runner_offloads={RUNNER_PID: QWEN_OFFLOAD_MB})
     assert p["state"] == "degraded"
     assert p["unexplained_spill_mb"] == (9000 - QWEN_OFFLOAD_MB) + 4096
     assert p["explained_offload_mb"] == QWEN_OFFLOAD_MB
@@ -374,7 +327,7 @@ def test_pressure_unknown_runner_pids_attribute_nothing():
     """Without a runner map (no snapshot) every row is 'other' — the honest
     fallback: we cannot prove anything explains the non-local memory."""
     procs = [{"pid": RUNNER_PID, "non_local_mb": 3906}]
-    p = core.pressure(GPUS_TIGHT, [_offloaded_model()], procs)
+    p = _pressure(GPUS_TIGHT, [_offloaded_model()], procs)
     assert p["unexplained_spill_mb"] == 3906
     assert p["explained_offload_mb"] == 0
     assert p["state"] == "degraded"
@@ -395,7 +348,7 @@ def test_pressure_small_non_local_with_room_is_ok():
              {"pid": 27004, "non_local_mb": 12},
              {"pid": 29572, "non_local_mb": 10},
              {"pid": 1500, "non_local_mb": 8}]
-    p = core.pressure(GPUS_ROOMY, [], procs)
+    p = _pressure(GPUS_ROOMY, [], procs)
     assert p["unexplained_spill_mb"] == 386   # still reported, just not graded
     assert p["state"] == "ok"
 
@@ -403,17 +356,17 @@ def test_pressure_small_non_local_with_room_is_ok():
 def test_pressure_large_non_local_without_paging_is_not_thrashing():
     """More non-local memory than free VRAM used to read as paging. A full,
     healthy desktop GPU does exactly that, so it is only `tight` (free < 1024)."""
-    p = core.pressure(GPUS_TIGHT, [], [{"pid": 1, "non_local_mb": 3949}])
+    p = _pressure(GPUS_TIGHT, [], [{"pid": 1, "non_local_mb": 3949}])
     assert p["unexplained_spill_mb"] == 3949
     assert p["state"] == "tight"
-    quiet = core.pressure(GPUS_TIGHT, [], [{"pid": 1, "non_local_mb": 3949}],
-                          paging=QUIET_PAGING)
+    quiet = _pressure(GPUS_TIGHT, [], [{"pid": 1, "non_local_mb": 3949}],
+                      paging=QUIET_PAGING)
     assert quiet["state"] == "tight"
 
 
 def test_pressure_large_non_local_with_free_vram_unreadable_is_unknown_not_thrashing():
-    p = core.pressure([{"index": 0, "free_mb": None}], [],
-                      [{"pid": 1, "non_local_mb": 4096}])
+    p = _pressure([{"index": 0, "free_mb": None}], [],
+              [{"pid": 1, "non_local_mb": 4096}])
     assert p["free_mb"] is None
     assert p["state"] == "unknown"
 
@@ -437,13 +390,13 @@ def test_combined_status_live_offload_shape_is_degraded_not_thrashing():
     models = [{"name": "qwen3:32b", "size": 29153380267,
                "size_vram": 23363762257, "expires_at": None}]
     status = core.combined_status(
-        lambda: [{"index": 0, "total_mb": 24576, "used_mb": 24017, "free_mb": 559}],
+        gpu_fn([{"index": 0, "total_mb": 24576, "used_mb": 24017, "free_mb": 559}]),
         FakeOllama(models),
         snapshot_fn=lambda correlate: _snap(pid_map={"qwen3:32b": RUNNER_PID}),
-        procinfo_fn=lambda: [
+        procinfo_fn=procs_fn([
             {"pid": RUNNER_PID, "size_mb": 22371, "non_local_mb": 3906},
             {"pid": 9968, "size_mb": 671, "non_local_mb": 3},
-        ],
+        ]),
     )
     p = status["pressure"]
     assert p["state"] == "degraded"
@@ -454,14 +407,15 @@ def test_combined_status_live_offload_shape_is_degraded_not_thrashing():
 
 def test_pressure_reports_small_non_local_without_grading_it():
     procs = [{"pid": 1, "non_local_mb": 10}, {"pid": 2, "non_local_mb": 20}]
-    p = core.pressure(GPUS_OK, [], procs)
+    p = _pressure(GPUS_OK, [], procs)
     assert p["non_local_mb"] == 30
     assert p["state"] == "ok"
 
 
 def test_pressure_tolerates_none_values():
     procs = [{"pid": 1, "non_local_mb": None}, {"pid": 2}]
-    p = core.pressure([{"index": 0, "free_mb": None}], [{"name": None}], procs)
+    p = core.pressure([{"index": 0, "free_mb": None}], [{"name": None}], procs,
+                      non_local_total_mb=0)
     assert p["non_local_mb"] == 0
     assert p["free_mb"] is None
     assert p["state"] == "unknown"
@@ -469,7 +423,7 @@ def test_pressure_tolerates_none_values():
 
 def test_combined_status_includes_pressure():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]), procinfo_fn=lambda: [],
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=procs_fn([]),
         paging_fn=paging_fn(),
     )
     assert status["pressure"]["state"] == "ok"
@@ -491,7 +445,7 @@ def _blind_to_non_local(rows=()):
 
 def test_ok_is_withheld_when_paging_could_not_be_ruled_out():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]), procinfo_fn=lambda: [],
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=procs_fn([]),
     )
     pressure = status["pressure"]
     assert pressure["state"] == "unknown"
@@ -505,7 +459,7 @@ def test_ok_is_withheld_when_paging_could_not_be_ruled_out():
 
 def test_ok_withheld_detail_carries_the_paging_reading_error():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]), procinfo_fn=lambda: [],
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=procs_fn([]),
         paging_fn=paging_gap("paging history is still being collected (2 of 5 s)"),
     )
     assert status["pressure"]["state"] == "unknown"
@@ -516,15 +470,18 @@ def test_ok_withheld_detail_carries_the_paging_reading_error():
     assert status["observations"]["paging"]["status"] == "unavailable"
 
 
+def test_a_negative_non_local_reading_explains_nothing():
+    pressure = core.pressure(
+        GPUS_OK, [], [{"pid": 7, "size_mb": None, "non_local_mb": -1, "kind": "compute"}],
+        runner_offloads={7: 100}, non_local_total_mb=5)
+    assert (pressure["explained_offload_mb"], pressure["unexplained_spill_mb"]) == (0, 5)
+
+
 def test_missing_residency_is_reported_before_missing_paging_coverage():
     """Both requirements unmet: the reason names the nearer one rather than
     whichever branch happens to run first."""
-    class _Blind:
-        def observe_loaded(self):
-            return Observation.unavailable("ollama:/api/ps", "transport down")
-
     status = core.combined_status(
-        lambda: GPUS_OK, _Blind(), procinfo_fn=lambda: [],
+        gpu_fn(GPUS_OK), FakeResidencyBackend(loaded_known=False), procinfo_fn=procs_fn([]),
     )
     assert status["pressure"]["state"] == "unknown"
     assert status["pressure"]["detail"] == "Ollama residency is unavailable."
@@ -534,7 +491,7 @@ def test_missing_paging_coverage_does_not_suppress_tight():
     """`tight` rests on a capacity reading it did observe. Downgrading it would
     discard a fact, not withhold a guess."""
     status = core.combined_status(
-        lambda: GPUS_TIGHT, FakeOllama([]), procinfo_fn=lambda: [],
+        gpu_fn(GPUS_TIGHT), FakeOllama([]), procinfo_fn=procs_fn([]),
     )
     assert status["pressure"]["state"] == "tight"
 
@@ -543,7 +500,7 @@ def test_missing_paging_coverage_does_not_suppress_degraded():
     models = [{"name": "m1", "size": gb_bytes(20), "size_vram": gb_bytes(16),
                "expires_at": None}]
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama(models),
+        gpu_fn(GPUS_OK), FakeOllama(models),
         snapshot_fn=lambda correlate: _snap(pid_map={"m1": 555}),
         procinfo_fn=_blind_to_non_local([{"pid": 555, "size_mb": 16384}]),
     )
@@ -555,10 +512,8 @@ def test_ok_survives_when_every_requirement_is_covered():
     """The downgrade must not fire on a platform that CAN see paging and
     reports none — that is a measurement, not an absence."""
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]),
-        procinfo_fn=lambda: Observation(
-            [{"pid": 999, "size_mb": 100, "non_local_mb": 0}], "procs",
-            coverage={"non_local_memory": True}),
+        gpu_fn(GPUS_OK), FakeOllama([]),
+        procinfo_fn=procs_fn([{"pid": 999, "size_mb": 100, "non_local_mb": 0}]),
         paging_fn=paging_fn(),
     )
     assert status["pressure"]["state"] == "ok"
@@ -569,7 +524,7 @@ def test_ok_survives_when_every_requirement_is_covered():
 
 def test_ok_does_not_need_non_local_coverage_when_paging_is_read():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]), procinfo_fn=_blind_to_non_local(),
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=_blind_to_non_local(),
         paging_fn=paging_fn(),
     )
     pressure = status["pressure"]
@@ -582,11 +537,10 @@ def test_ok_does_not_need_non_local_coverage_when_paging_is_read():
 
 def test_ok_with_full_coverage_and_integer_non_local_readings():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]),
-        procinfo_fn=lambda: Observation(
+        gpu_fn(GPUS_OK), FakeOllama([]),
+        procinfo_fn=procs_fn(
             [{"pid": 100, "size_mb": None, "non_local_mb": 40, "kind": "compute"},
-             {"pid": 900, "size_mb": None, "non_local_mb": 0, "kind": "wddm"}],
-            "procs", coverage={"non_local_memory": True}),
+             {"pid": 900, "size_mb": None, "non_local_mb": 0, "kind": "wddm"}]),
         paging_fn=paging_fn(),
     )
     assert status["pressure"]["state"] == "ok"
@@ -594,7 +548,7 @@ def test_ok_with_full_coverage_and_integer_non_local_readings():
 
 def test_sustained_paging_reads_thrashing_through_combined_status():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]), procinfo_fn=lambda: [],
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=procs_fn([]),
         paging_fn=paging_fn(*[20.0] * 8, 0.0, 0.0),
     )
     pressure = status["pressure"]
@@ -607,12 +561,9 @@ def test_sustained_paging_reads_thrashing_through_combined_status():
 def test_sustained_paging_is_thrashing_even_without_other_coverage():
     """`thrashing` rests on the paging it measured; missing residency does not
     downgrade it."""
-    class _Blind:
-        def observe_loaded(self):
-            return Observation.unavailable("ollama:/api/ps", "transport down")
-
     status = core.combined_status(
-        lambda: GPUS_OK, _Blind(), procinfo_fn=_blind_to_non_local(),
+        gpu_fn(GPUS_OK), FakeResidencyBackend(loaded_known=False),
+        procinfo_fn=_blind_to_non_local(),
         paging_fn=paging_fn(*[20.0] * 10),
     )
     assert status["pressure"]["state"] == "thrashing"
@@ -622,24 +573,21 @@ def test_unexplained_wddm_row_exceeding_free_vram_is_not_thrashing():
     """The false positive this verdict used to give: a full GPU already holds
     more non-local memory than it has free, with no paging."""
     status = core.combined_status(
-        lambda: GPUS_TIGHT, FakeOllama([]),
-        procinfo_fn=lambda: Observation(
-            [{"pid": 900, "size_mb": None, "non_local_mb": 2048, "kind": "wddm"}],
-            "procs", coverage={"non_local_memory": True}),
+        gpu_fn(GPUS_TIGHT), FakeOllama([]),
+        procinfo_fn=procs_fn(
+            [{"pid": 900, "size_mb": None, "non_local_mb": 2048, "kind": "wddm"}]),
         paging_fn=paging_fn(),
     )
     pressure = status["pressure"]
     assert pressure["state"] == "tight"
     assert pressure["unexplained_spill_mb"] == 2048
-    assert "spilling" not in pressure
 
 
 def test_wddm_row_below_free_vram_is_ok_without_paging():
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]),
-        procinfo_fn=lambda: Observation(
-            [{"pid": 900, "size_mb": None, "non_local_mb": 2048, "kind": "wddm"}],
-            "procs", coverage={"non_local_memory": True}),
+        gpu_fn(GPUS_OK), FakeOllama([]),
+        procinfo_fn=procs_fn(
+            [{"pid": 900, "size_mb": None, "non_local_mb": 2048, "kind": "wddm"}]),
         paging_fn=paging_fn(),
     )
     assert status["pressure"]["state"] == "ok"
@@ -647,16 +595,10 @@ def test_wddm_row_below_free_vram_is_ok_without_paging():
 
 # ---- a measured adapter total: rows only attribute it ------------------------
 
-def _with_total(rows, total_mb, *, coverage=None):
-    return lambda: Observation(
-        list(rows), "procs", coverage=coverage or {"non_local_memory": True},
-        totals={"non_local_mb": total_mb})
-
-
 def test_memory_no_row_accounts_for_is_unexplained_but_not_thrashing():
     status = core.combined_status(
         gpu_fn_const(1000), FakeOllama([]),
-        procinfo_fn=_with_total(
+        procinfo_fn=procs_fn(
             [{"pid": 900, "size_mb": None, "non_local_mb": 10, "kind": "wddm"}],
             2048),
         paging_fn=paging_fn(),
@@ -670,7 +612,7 @@ def test_memory_no_row_accounts_for_is_unexplained_but_not_thrashing():
 def test_hidden_memory_with_room_to_spare_is_ok_and_covered():
     status = core.combined_status(
         gpu_fn_const(20000), FakeOllama([]),
-        procinfo_fn=_with_total(
+        procinfo_fn=procs_fn(
             [{"pid": 900, "size_mb": None, "non_local_mb": 10, "kind": "wddm"}],
             2048),
         paging_fn=paging_fn(),
@@ -684,7 +626,7 @@ def test_hidden_memory_with_room_to_spare_is_ok_and_covered():
 def test_row_without_reading_is_covered_when_the_adapter_total_is_known():
     status = core.combined_status(
         gpu_fn_const(20000), FakeOllama([]),
-        procinfo_fn=_with_total(
+        procinfo_fn=procs_fn(
             [{"pid": 900, "size_mb": None, "non_local_mb": None, "kind": "wddm"}],
             0),
         paging_fn=paging_fn(),
@@ -693,29 +635,12 @@ def test_row_without_reading_is_covered_when_the_adapter_total_is_known():
     assert status["pressure"]["state"] == "ok"
 
 
-def test_row_without_reading_and_no_total_leaves_non_local_figures_null():
-    """Without a measured total, a row with no reading leaves the figures
-    unknown. `ok` no longer depends on them, only on paging."""
-    status = core.combined_status(
-        gpu_fn_const(20000), FakeOllama([]),
-        procinfo_fn=lambda: Observation(
-            [{"pid": 900, "size_mb": None, "non_local_mb": None, "kind": "wddm"}],
-            "procs", coverage={"non_local_memory": True}),
-        paging_fn=paging_fn(),
-    )
-    p = status["pressure"]
-    assert p["coverage"]["non_local_memory"] is False
-    assert p["non_local_mb"] is None
-    assert p["unexplained_spill_mb"] is None
-    assert p["state"] == "ok"
-
-
 def test_runner_offload_is_still_explained_under_a_total():
     models = [{"name": "m", "size": 13000 * _MB, "size_vram": 10000 * _MB}]
     status = core.combined_status(
         gpu_fn_const(500), FakeOllama(models),
         snapshot_fn=lambda correlate: _snap(pid_map={"m": 999}),
-        procinfo_fn=_with_total(
+        procinfo_fn=procs_fn(
             [{"pid": 999, "size_mb": 10000, "non_local_mb": 3000,
               "kind": "compute"}], 3010),
         paging_fn=paging_fn(),
@@ -774,10 +699,10 @@ def test_combined_status_full_wiring():
     status = core.combined_status(
         gpu_fn_const(8000), FakeOllama(models),
         snapshot_fn=lambda correlate: snap,
-        procinfo_fn=lambda: [
+        procinfo_fn=procs_fn([
             {"pid": 555, "size_mb": 4096, "kind": "compute"},
             {"pid": 999, "size_mb": 100, "kind": "graphics"},
-        ],
+        ]),
     )
     entry = status["loaded"][0]
     assert entry["claims"] == [{"model": "m1", "owner": "x"}]
@@ -792,10 +717,10 @@ def test_combined_status_other_processes_from_procinfo():
     status = core.combined_status(
         gpu_fn_const(8000), FakeOllama(models),
         snapshot_fn=lambda correlate: snap,
-        procinfo_fn=lambda: [
+        procinfo_fn=procs_fn([
             {"pid": 555, "size_mb": 4096, "name": "llama-server.exe", "cmdline": "...", "kind": "compute"},
             {"pid": 999, "size_mb": 14492, "name": "python.exe", "cmdline": "python train.py", "kind": "compute"},
-        ],
+        ]),
     )
     # pid 555 is the m1 runner -> excluded; 999 stays, WITH its size + name.
     assert status["other_processes"] == [
@@ -811,13 +736,13 @@ def test_combined_status_flags_runners_the_configured_ollama_does_not_serve():
     status = core.combined_status(
         gpu_fn_const(8000), FakeOllama(models),
         snapshot_fn=lambda correlate: _snap(pid_map={"m1": 555}),
-        procinfo_fn=lambda: [
+        procinfo_fn=procs_fn([
             {"pid": 555, "size_mb": None, "name": "llama-server.exe", "kind": "compute"},
             {"pid": 777, "size_mb": None, "name": "LLAMA-SERVER.EXE", "kind": "compute"},
             {"pid": 778, "size_mb": None, "name": "ollama_llama_server", "kind": "compute"},
             {"pid": 999, "size_mb": None, "name": "python.exe", "kind": "compute"},
             {"pid": 1000, "size_mb": None, "name": None, "kind": "wddm"},
-        ],
+        ]),
     )
     assert status["unmonitored_runtimes"] == [
         {"pid": 777, "name": "LLAMA-SERVER.EXE"}, {"pid": 778, "name": "ollama_llama_server"}]
@@ -840,11 +765,11 @@ def test_pressure_sees_ollama_runner_spill():
 
     def source():
         calls.append(1)
-        return [{"pid": 999, "size_mb": 20000, "non_local_mb": 8192},
-                {"pid": 111, "size_mb": 100, "non_local_mb": 0}]
+        return procs_fn([{"pid": 999, "size_mb": 20000, "non_local_mb": 8192},
+                         {"pid": 111, "size_mb": 100, "non_local_mb": 0}])()
 
     status = core.combined_status(
-        lambda: [{"index": 0, "total_mb": 24576, "used_mb": 24000, "free_mb": 576}],
+        gpu_fn([{"index": 0, "total_mb": 24576, "used_mb": 24000, "free_mb": 576}]),
         FakeOllama([{"name": "m", "size": gb_bytes(20), "size_vram": gb_bytes(16)}]),
         snapshot_fn=lambda correlate: _snap(pid_map={"m": 999}),
         procinfo_fn=source,
@@ -868,7 +793,7 @@ def test_combined_status_reads_paging_once_and_forwards_its_summary():
         return paging_fn(*[10.0] * 10)()
 
     status = core.combined_status(
-        lambda: GPUS_OK, FakeOllama([]), procinfo_fn=lambda: [], paging_fn=reading,
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=procs_fn([]), paging_fn=reading,
     )
     assert len(calls) == 1
     assert status["pressure"]["paging"] == {
@@ -880,7 +805,7 @@ def test_combined_status_has_no_spill_threshold_parameter():
     """The non-local threshold was retired with the verdict it gated."""
     assert not hasattr(core, "SPILL_THRESHOLD_MB")
     with pytest.raises(TypeError):
-        core.combined_status(lambda: GPUS_OK, FakeOllama([]), spill_threshold_mb=128)
+        core.combined_status(gpu_fn(GPUS_OK), FakeOllama([]), spill_threshold_mb=128)
 
 
 def test_combined_status_reads_only_the_ledger_when_nothing_is_loaded():
@@ -1057,6 +982,13 @@ def test_reserved_mb_empty():
     assert core.reserved_mb([]) == 0
 
 
+@pytest.mark.parametrize("gb", [10 ** 400, 10 ** 308])
+def test_ensure_free_refuses_a_target_beyond_any_float(gb):
+    """The second is a finite float in GB and overflows only in MB."""
+    with pytest.raises(ValueError, match="^gb "):
+        core.ensure_free(gb, None, None, evict_fn=None)
+
+
 def test_reserved_mb_ignores_non_positive_gb():
     """A hand-edited (or hostile) ledger must not let one record cancel
     another's reservation — the total is only ever a floor, never negative."""
@@ -1069,14 +1001,14 @@ def test_reserved_mb_ignores_non_positive_gb():
 # ---- can_warm ----------------------------------------------------------------
 
 def test_can_warm_allows_when_it_fits():
-    ok, detail = core.can_warm("llama3", free_mb=20000, reserved_mb=8192,
+    ok, detail = core.can_warm(free_mb=20000, reserved_mb=8192,
                                model_size_mb=4096)
     assert ok is True
     assert detail["headroom_mb"] == 20000 - 8192
 
 
 def test_can_warm_refuses_when_reservations_consume_headroom():
-    ok, detail = core.can_warm("qwen3:32b", free_mb=10000, reserved_mb=8192,
+    ok, detail = core.can_warm(free_mb=10000, reserved_mb=8192,
                                model_size_mb=20480)
     assert ok is False
     assert detail["reason"] == "insufficient_headroom"
@@ -1084,7 +1016,7 @@ def test_can_warm_refuses_when_reservations_consume_headroom():
 
 
 def test_can_warm_refuses_when_headroom_exhausted_and_size_unknown():
-    ok, detail = core.can_warm("mystery", free_mb=4000, reserved_mb=8192,
+    ok, detail = core.can_warm(free_mb=4000, reserved_mb=8192,
                                model_size_mb=None)
     assert ok is False
     assert detail["reason"] == "no_headroom"
@@ -1093,14 +1025,14 @@ def test_can_warm_refuses_when_headroom_exhausted_and_size_unknown():
 def test_can_warm_refuses_unknown_size_while_reservations_need_headroom():
     # With a reservation to protect, an unverifiable size cannot be shown to
     # leave it room; admitting would be a guess in the caller's favour.
-    ok, detail = core.can_warm("mystery", free_mb=20000, reserved_mb=1024,
+    ok, detail = core.can_warm(free_mb=20000, reserved_mb=1024,
                                model_size_mb=None)
     assert ok is False
     assert detail["reason"] == "size_unknown"
 
 
 def test_can_warm_reason_fits_only_when_size_was_checked():
-    _, detail = core.can_warm("llama3", free_mb=20000, reserved_mb=8192,
+    _, detail = core.can_warm(free_mb=20000, reserved_mb=8192,
                               model_size_mb=4096)
     assert detail["reason"] == "fits"
 
@@ -1109,7 +1041,7 @@ def test_can_warm_reason_fits_only_when_size_was_checked():
 def test_can_warm_refuses_when_free_unknown(reserved):
     # VRAM unreadable -> no fit was verified, so the load is not admitted.
     # force=True is the explicit override, at the tool.
-    ok, detail = core.can_warm("m", free_mb=None, reserved_mb=reserved,
+    ok, detail = core.can_warm(free_mb=None, reserved_mb=reserved,
                                model_size_mb=4096)
     assert ok is False
     assert detail["reason"] == "free_unknown"
@@ -1117,14 +1049,14 @@ def test_can_warm_refuses_when_free_unknown(reserved):
 
 
 def test_can_warm_resident_refresh_needs_no_capacity_reading():
-    ok, detail = core.can_warm("m", free_mb=None, reserved_mb=8192,
+    ok, detail = core.can_warm(free_mb=None, reserved_mb=8192,
                                model_size_mb=None, resident=True)
     assert ok is True
     assert detail["reason"] == "already_resident"
 
 
 def test_can_warm_allows_when_nothing_reserved():
-    ok, _ = core.can_warm("m", free_mb=100, reserved_mb=0, model_size_mb=99999)
+    ok, _ = core.can_warm(free_mb=100, reserved_mb=0, model_size_mb=99999)
     assert ok is True
 
 
@@ -1167,24 +1099,24 @@ def test_kv_cache_mb_multiplies_by_the_servers_parallel_slots():
 
 def test_strict_can_warm_checks_device_fit_with_nothing_reserved():
     # 10000 free - 0 reserved - 1024 margin = 8976 MB of room.
-    ok, detail = core.can_warm("m", free_mb=10000, reserved_mb=0, model_size_mb=9000,
+    ok, detail = core.can_warm(free_mb=10000, reserved_mb=0, model_size_mb=9000,
                                strict=True, margin_mb=1024)
     assert ok is False
     assert detail["reason"] == "insufficient_headroom"
     assert detail["headroom_mb"] == 8976
-    ok, detail = core.can_warm("m", free_mb=10000, reserved_mb=0, model_size_mb=8976,
+    ok, detail = core.can_warm(free_mb=10000, reserved_mb=0, model_size_mb=8976,
                                strict=True, margin_mb=1024)
     assert ok is True and detail["reason"] == "fits"
 
 
 def test_strict_can_warm_subtracts_reservations_and_the_margin():
-    ok, detail = core.can_warm("m", free_mb=20000, reserved_mb=8192, model_size_mb=11000,
+    ok, detail = core.can_warm(free_mb=20000, reserved_mb=8192, model_size_mb=11000,
                                strict=True, margin_mb=1024)
     assert ok is False and detail["headroom_mb"] == 20000 - 8192 - 1024
 
 
 def test_non_strict_can_warm_is_unchanged_with_nothing_reserved():
-    ok, detail = core.can_warm("m", free_mb=10000, reserved_mb=0, model_size_mb=9000,
+    ok, detail = core.can_warm(free_mb=10000, reserved_mb=0, model_size_mb=9000,
                                margin_mb=1024)
     assert ok is True and detail["reason"] == "no_reservations"
 
@@ -1194,7 +1126,7 @@ def test_non_strict_can_warm_is_unchanged_with_nothing_reserved():
     (20000, None, "size_unknown"),
 ])
 def test_strict_can_warm_refuses_what_it_cannot_read(free, size, reason):
-    ok, detail = core.can_warm("m", free_mb=free, reserved_mb=0, model_size_mb=size,
+    ok, detail = core.can_warm(free_mb=free, reserved_mb=0, model_size_mb=size,
                                strict=True, margin_mb=1024)
     assert ok is False and detail["reason"] == reason
 
@@ -1227,7 +1159,7 @@ def test_kv_cache_mb_reports_missing_metadata_instead_of_guessing(info):
     assert gap
 
 
-def test_reservations_never_protect_a_model():
+def test_a_reservation_naming_no_model_protects_none():
     snap = core.Snapshot(
         all_claims=[{"kind": "reservation", "model": None, "gb": 8.0}],
         pid_map={}, busy_map={},

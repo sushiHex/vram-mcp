@@ -26,7 +26,7 @@ def _raise(exc):
 
 
 def test_observe_gpu_parses_csv():
-    assert gpu.observe_gpu(0, runner=_smi(FAKE_CSV)).data == [
+    assert gpu._observe_smi(0, _smi(FAKE_CSV)).data == [
         {
             "index": 0,
             "uuid": "GPU-4090",
@@ -39,21 +39,21 @@ def test_observe_gpu_parses_csv():
 
 
 def test_observe_gpu_selects_requested_device_only():
-    assert gpu.observe_gpu(1, runner=_smi(FAKE_CSV)).data == [{
+    assert gpu._observe_smi(1, _smi(FAKE_CSV)).data == [{
         "index": 1, "uuid": "GPU-3060", "name": "NVIDIA GeForce RTX 3060",
         "total_mb": 12288, "used_mb": 2048, "free_mb": 10240,
     }]
 
 
 def test_device_one_free_memory_cannot_hide_device_zero_pressure():
-    observation = gpu.observe_gpu(0, runner=_smi(FAKE_CSV))
+    observation = gpu._observe_smi(0, _smi(FAKE_CSV))
     assert observation.known is True
     assert observation.scope == "gpu:index=0"
     assert observation.data[0]["free_mb"] == 564
 
 
 def test_observe_gpu_skips_blank_lines():
-    data = gpu.observe_gpu(0, runner=_smi("\n0, GPU-id, GPU0, 100, 40, 60\n\n")).data
+    data = gpu._observe_smi(0, _smi("\n0, GPU-id, GPU0, 100, 40, 60\n\n")).data
     assert [row["free_mb"] for row in data] == [60]
 
 
@@ -63,7 +63,7 @@ def test_observe_gpu_skips_blank_lines():
     subprocess.CalledProcessError(1, "nvidia-smi"),
 ])
 def test_observe_gpu_reports_a_failed_nvidia_smi_as_unknown(error):
-    observation = gpu.observe_gpu(0, runner=_raise(error))
+    observation = gpu._observe_smi(0, _raise(error))
     assert observation.known is False and observation.data is None
 
 
@@ -72,13 +72,13 @@ def test_observe_gpu_reports_a_failed_nvidia_smi_as_unknown(error):
     "0, GPU0, 100, 40\n",                # only 4 columns
 ])
 def test_observe_gpu_reports_an_unparsable_row_as_unknown(csv):
-    observation = gpu.observe_gpu(0, runner=_smi(csv))
+    observation = gpu._observe_smi(0, _smi(csv))
     assert observation.known is False and observation.data is None
 
 
 def test_observe_gpu_distinguishes_failed_from_successful_empty():
-    failed = gpu.observe_gpu(runner=_raise(FileNotFoundError))
-    empty = gpu.observe_gpu(runner=_smi(""))
+    failed = gpu._observe_smi(0, _raise(FileNotFoundError))
+    empty = gpu._observe_smi(0, _smi(""))
     assert failed.known is False
     assert failed.data is None
     assert failed.metadata()["status"] == "unavailable"
@@ -87,7 +87,7 @@ def test_observe_gpu_distinguishes_failed_from_successful_empty():
 
 
 def test_observe_gpu_reports_missing_selected_index():
-    result = gpu.observe_gpu(2, runner=_smi(FAKE_CSV))
+    result = gpu._observe_smi(2, _smi(FAKE_CSV))
     assert result.known is False
     assert "index 2" in result.error
 

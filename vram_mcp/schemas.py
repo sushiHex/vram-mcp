@@ -139,7 +139,7 @@ class EnsureFreeResult(CoordinationBase):
     # No `operation_id` or `retry_count`: ensure_free is a batch that delegates
     # each eviction to its own operation, so those describe an `attempts` entry
     # and were only ever reportable as a constant here. The retry BOUNDARY does
-    # generalize — see _ensure_free_result, which lifts it from the attempts.
+    # generalize — see server._latest_boundary, which lifts it from the attempts.
     pending_until: str | None
     retry_after: str | None
     already_free: bool

@@ -15,6 +15,13 @@ def test_invalid_observation_is_unknown_not_empty(payload):
     assert reading.data is None and not reading.known
 
 
+@pytest.mark.parametrize("failure", [
+    {"raise_on": "get"}, {"get_response": FakeResponse(500, {"models": []})}])
+def test_a_failed_loaded_read_is_unknown_not_empty(failure):
+    reading = OllamaClient(session=FakeSession(**failure)).observe_loaded()
+    assert reading.data is None and not reading.known
+
+
 def test_successful_empty_observation_is_known():
     client = OllamaClient(session=FakeSession(get_response=FakeResponse(200, {"models": []})))
     assert client.observe_loaded().known
@@ -71,8 +78,8 @@ def test_residency_changes_outwait_a_slow_load_but_connect_fast():
 
     client.change_residency("llama3", 0, resident=False)
 
-    assert [call["timeout"] for call in session.post_calls] == [(10, 110)]
-    assert session.get_calls[0]["timeout"] == 10
+    assert [call["timeout"] for call in session.post_calls] == [(0.5, 110)]
+    assert session.get_calls[0]["timeout"] == (0.5, 10)
 
 
 def test_a_residency_request_ends_inside_its_operation_lease():
@@ -84,7 +91,7 @@ def test_a_per_request_timeout_replaces_the_read_timeout_only():
     session = FakeSession(get_response=FakeResponse(200, {"models": [{"name": "llama3:latest"}]}),
                           post_response=FakeResponse(200, {"done": True}))
     result = OllamaClient(session=session).change_residency("llama3", "5m", resident=True, timeout=300)
-    assert session.post_calls[0]["timeout"] == (10, 300)
+    assert session.post_calls[0]["timeout"] == (0.5, 300)
     # The applied budget is reported, so a caller can see what it got.
     assert result["timeout_seconds"] == 300
 
@@ -122,6 +129,20 @@ def test_an_interrupted_request_names_its_exception():
     assert "ConnectionError" in result["detail"]
 
 
+@pytest.mark.parametrize("url, seconds", [
+    ("http://127.0.0.1:11434", 0.5), ("http://LOCALHOST:11434/", 0.5), ("http://[::1]:11434", 0.5),
+    ("http://gpu-box:11434", 10), ("http://localhost.example:11434", 10),
+    ("http://127.0.0.1.example", 10), ("http://[bad", 10),
+    ("http://localhost:pass@example.org:11434", 10), ("http://localhost:1@example.org", 10),
+])
+def test_only_a_loopback_ollama_gets_the_short_connect_timeout(url, seconds):
+    """Windows retries a refused loopback connection for 2 s; a remote server
+    may need that long to answer."""
+    session = FakeSession(get_response=FakeResponse(200, {"models": []}))
+    OllamaClient(url, session=session).observe_loaded()
+    assert session.get_calls[0]["timeout"] == (seconds, 10)
+
+
 def test_observe_show_returns_model_info():
     info = {"general.architecture": "llama", "llama.block_count": 32}
     session = FakeSession(post_response=FakeResponse(200, {"model_info": info}))
@@ -129,7 +150,7 @@ def test_observe_show_returns_model_info():
     assert reading.known and reading.data == info
     assert session.post_calls[0]["url"].endswith("/api/show")
     assert session.post_calls[0]["json"] == {"model": "llama3:latest"}
-    assert session.post_calls[0]["timeout"] == 10
+    assert session.post_calls[0]["timeout"] == (0.5, 10)
 
 
 @pytest.mark.parametrize("make_session", [
@@ -172,32 +193,6 @@ class FakeSession:
         if self.raise_on == "post":
             raise self.post_error or requests.ConnectionError("refused")
         return self.post_response
-
-
-def test_ps_parses_models():
-    models = [
-        {"name": "llama3", "size": 5000000000, "size_vram": 4800000000,
-         "expires_at": "2026-07-11T10:00:00Z"},
-    ]
-    session = FakeSession(get_response=FakeResponse(200, {"models": models}))
-    client = OllamaClient(session=session)
-    assert client.ps() == models
-    assert session.get_calls[0]["url"] == "http://127.0.0.1:11434/api/ps"
-
-
-def test_ps_missing_models_key_returns_empty():
-    session = FakeSession(get_response=FakeResponse(200, {}))
-    assert OllamaClient(session=session).ps() == []
-
-
-def test_ps_transport_error_returns_empty():
-    session = FakeSession(raise_on="get")
-    assert OllamaClient(session=session).ps() == []
-
-
-def test_ps_http_error_returns_empty():
-    session = FakeSession(get_response=FakeResponse(500, {}))
-    assert OllamaClient(session=session).ps() == []
 
 
 def test_observe_tags_reports_canonical_sizes_and_skips_unknown_ones():

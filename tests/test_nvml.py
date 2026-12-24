@@ -1,5 +1,6 @@
 """Tests for vram_mcp.nvml — pure, no real GPU/driver needed."""
 
+import sys
 import time
 
 from vram_mcp import nvml as nvml_mod
@@ -117,6 +118,12 @@ def test_observe_processes_merges_compute_and_graphics_dedup():
     ]
 
 
+def test_observe_processes_keeps_the_last_entry_of_a_pid_listed_twice():
+    fake = FakeNvml(compute_procs=[_Proc(3, 10 * 1024**2), _Proc(3, 700 * 1024**2)])
+    assert nvml_mod.observe_processes(nvml=fake).data == [
+        {"pid": 3, "size_mb": 700, "kind": "compute"}]
+
+
 def test_observe_processes_reports_partial_query_coverage():
     fake = FakeNvml(fail_compute=True, graphics_procs=[_Proc(300, 50 * 1024**2)])
     result = nvml_mod.observe_processes(nvml=fake)
@@ -190,10 +197,7 @@ def test_nvml_busy_map_all_none_when_unavailable():
 
 
 def test_nvml_busy_map_all_none_when_nvml_import_is_unavailable(monkeypatch):
-    def missing():
-        raise ImportError("missing")
-
-    monkeypatch.setattr(nvml_mod, "_default_nvml", missing)
+    monkeypatch.setitem(sys.modules, "pynvml", None)    # importing it raises ImportError
     assert nvml_mod.nvml_busy_map([111, 222]) == {111: None, 222: None}
 
 

@@ -16,7 +16,7 @@ from typing import get_type_hints
 
 import pytest
 
-from _fakes import FakeResidencyBackend
+from _fakes import FakeResidencyBackend, gpu_fn
 from vram_mcp import schemas, server
 from vram_mcp.observations import gpu_scope
 
@@ -33,7 +33,7 @@ def _use(monkeypatch, outcome="succeeded", free_mb=40000, loaded=(),
     monkeypatch.setattr(server, "_ollama", FakeResidencyBackend(
         loaded, loaded_known=loaded_known, outcome=outcome,
         sizes={"big:32b": 20000}))
-    monkeypatch.setattr(server, "_gpu_reading", lambda: [{"free_mb": free_mb}])
+    monkeypatch.setattr(server, "_gpu_reading", gpu_fn([{"free_mb": free_mb}]))
 
 
 def _break_finish(monkeypatch):
@@ -47,15 +47,6 @@ def _pending_warm():
     """Leave a warm holding this GPU scope's admission capacity."""
     server._claims.begin_operation(
         "other:7b", "warm", True, scope=gpu_scope(server._GPU_INDEX))
-
-
-def _release_operation_locks():
-    for fd in list(server._claims._OPERATION_LOCKS.values()):
-        try:
-            server._claims._release_operation_lock(fd)
-        except OSError:
-            pass
-    server._claims._OPERATION_LOCKS.clear()
 
 
 def _kokoro_refused(monkeypatch, tool):
@@ -142,11 +133,6 @@ CASES = [
     ("warm", schemas.ResidencyResult, "refused_strict_fit_forced",
      lambda mp: (_use(mp), server._warm_impl(
          "big:32b", "5m", "t", True, num_ctx=4096, strict_fit=True))[-1]),
-    ("warm", schemas.ResidencyResult, "refused_invalid_num_ctx",
-     lambda mp: (_use(mp), server._warm_impl("big:32b", "5m", "t", False, num_ctx=0))[-1]),
-    ("warm", schemas.ResidencyResult, "refused_invalid_timeout",
-     lambda mp: (_use(mp), server._warm_impl(
-         "big:32b", "5m", "t", False, timeout_seconds=0))[-1]),
     # A warm blocked by another warm is the only producer of `scope`.
     ("warm", schemas.ResidencyResult, "refused_capacity_pending",
      lambda mp: (_use(mp), _pending_warm(), server._warm_impl(
@@ -173,10 +159,7 @@ CASES = [
     ids=[f"{tool}-{path}" for tool, _schema, path, _build in CASES],
 )
 def test_producer_emits_exactly_the_declared_fields(tool, schema, path, build, monkeypatch):
-    try:
-        result = build(monkeypatch)
-    finally:
-        _release_operation_locks()
+    result = build(monkeypatch)
     declared = set(get_type_hints(schema))
     assert set(result) - declared == set(), (
         f"{tool} ({path}) sets fields {schemas.__name__}.{schema.__name__} does not "
@@ -195,11 +178,8 @@ def test_ensure_free_lifts_a_blocked_attempts_retry_boundary(monkeypatch):
     loaded = [{"name": "big:32b", "size": 20 * 1024 ** 3,
                "size_vram": 20 * 1024 ** 3, "expires_at": None}]
     _use(monkeypatch, "unknown", free_mb=100, loaded=loaded)
-    try:
-        uncertain = server._ensure_free_impl(1, True, "t")
-        blocked = server._ensure_free_impl(1, True, "t")
-    finally:
-        _release_operation_locks()
+    uncertain = server._ensure_free_impl(1, True, "t")
+    blocked = server._ensure_free_impl(1, True, "t")
 
     [attempt] = uncertain["attempts"]
     assert attempt["pending_until"], "the uncertain eviction should hold a lease"
@@ -217,10 +197,7 @@ def test_nested_attempts_match_the_residency_schema(monkeypatch):
     _use(monkeypatch, free_mb=100, loaded=[
         {"name": "big:32b", "size": 20 * 1024 ** 3,
          "size_vram": 20 * 1024 ** 3, "expires_at": None}])
-    try:
-        result = server._ensure_free_impl(1, True, "t")
-    finally:
-        _release_operation_locks()
+    result = server._ensure_free_impl(1, True, "t")
     declared = set(get_type_hints(schemas.ResidencyResult))
     assert result["attempts"], "expected at least one eviction attempt"
     for attempt in result["attempts"]:

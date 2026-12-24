@@ -19,7 +19,8 @@ import threading
 import time
 from typing import Callable, Optional
 
-from ._util import BYTES_PER_MB, bytes_to_mb, nvml_text
+from ._util import BYTES_PER_MB, bytes_to_mb, nvml_text, run_checked as _run
+from .nvml import session
 from .observations import Observation, gpu_scope
 
 NVML_TIMEOUT_SECONDS = 5.0
@@ -33,10 +34,7 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
     v1's minus the driver-reserved memory, matching ``nvidia-smi``. Partial
     MiB round toward less headroom: ``used_mb`` up, ``free_mb`` down.
     """
-    if nvml is None:
-        import pynvml as nvml
-    nvml.nvmlInit()
-    try:
+    with session(nvml) as nvml:
         count = nvml.nvmlDeviceGetCount()
         if count == 0:
             return None
@@ -52,11 +50,6 @@ def _nvml_row(index: int, nvml=None) -> Optional[dict]:
             "used_mb": -(-mem.used // BYTES_PER_MB),  # garbage raises: falls back to nvidia-smi
             "free_mb": bytes_to_mb(mem.free),
         }
-    finally:
-        try:
-            nvml.nvmlShutdown()
-        except Exception:
-            pass
 
 
 class _MissingIndex(Exception):
@@ -104,26 +97,22 @@ def _collect(index: int, nvml, deadline: float) -> Observation[list[dict]]:
 class _Read:
     """One GPU reading on its own daemon thread, due by ``deadline``."""
 
-    def __init__(self, key, collect: Callable[[float], Observation], timeout: float,
-                 scope: str):
-        self.key = key
-        self.timeout = timeout
+    def __init__(self, index: int, nvml, timeout: float):
+        self.index, self.nvml, self.timeout = index, nvml, timeout
         self.deadline = time.monotonic() + timeout
         # Set once a caller's wait expires: then the reading has stalled,
         # whatever a coarse clock says about the deadline.
         self.stalled = False
         self.done = threading.Event()
         self.observation: Optional[Observation] = None
-        self._scope = scope
-        threading.Thread(target=self._run, args=(collect,), name="vram-mcp-gpu",
-                         daemon=True).start()
+        threading.Thread(target=self._run, name="vram-mcp-gpu", daemon=True).start()
 
-    def _run(self, collect):
+    def _run(self):
         try:
-            self.observation = collect(self.deadline)
+            self.observation = _collect(self.index, self.nvml, self.deadline)
         except Exception as exc:  # a defect in collection, not a reading
             self.observation = Observation.unavailable(
-                "nvml", f"GPU reading failed: {_error_text(exc)}", scope=self._scope)
+                "nvml", f"GPU reading failed: {_error_text(exc)}", scope=gpu_scope(self.index))
         finally:
             self.done.set()
 
@@ -132,22 +121,32 @@ _reads = threading.Lock()
 _current: Optional[_Read] = None
 
 
-def _bounded(key, collect: Callable[[float], Observation], timeout: float,
-             scope: str) -> Observation:
-    """``collect()`` on a worker thread, answered by its deadline.
+def observe_gpu(
+    index: int = 0, *, nvml=None, timeout: float = NVML_TIMEOUT_SECONDS,
+) -> Observation[list[dict]]:
+    """Observe VRAM for one explicitly selected GPU.
+
+    Reads NVML (``nvml`` injects an implementation), or ``nvidia-smi`` when
+    NVML fails. A successful observation contains zero or one row. A failure
+    has ``data=None`` so callers never mistake failed collection for an idle
+    machine; a GPU index the device list lacks is unavailable with a
+    configuration-oriented error. An NVML read that times out isn't retried
+    through ``nvidia-smi``, which would stall on the same driver.
 
     At most one reading runs at a time. A caller joins the one in flight for
-    the same ``key`` and shares its deadline and its (immutable) result. A
+    the same GPU and shares its deadline and its (immutable) result. A
     reading that misses its deadline is abandoned, not killed (Python can't
     interrupt a thread in a driver call); until it returns, callers are
     answered at once, so a stalled driver strands one thread, not one per call.
     """
     global _current
+    scope = gpu_scope(index)
     with _reads:
         job = _current
         if job is None or job.done.is_set():
-            job = _current = _Read(key, collect, timeout, scope)
-        elif job.key != key or job.stalled or time.monotonic() >= job.deadline:
+            job = _current = _Read(index, nvml, timeout)
+        elif (job.index != index or job.nvml is not nvml or job.stalled
+              or time.monotonic() >= job.deadline):
             return Observation.unavailable(
                 "nvml", "an earlier GPU reading has not returned", scope=scope)
     if not job.done.wait(max(0.0, job.deadline - time.monotonic())):
@@ -161,6 +160,7 @@ def _bounded(key, collect: Callable[[float], Observation], timeout: float,
             observation, data=[dict(row) for row in observation.data])
     return observation
 
+
 # The fields we request, in order, from nvidia-smi.
 _QUERY_FIELDS = "index,uuid,name,memory.total,memory.used,memory.free"
 
@@ -169,22 +169,6 @@ _NVIDIA_SMI_CMD = [
     f"--query-gpu={_QUERY_FIELDS}",
     "--format=csv,noheader,nounits",
 ]
-
-
-def _run(cmd: list[str], timeout: float = 5) -> str:
-    """Run ``cmd`` and return stdout. Raises on non-zero exit / missing binary.
-
-    Isolated in its own function so tests can monkeypatch it (or callers can
-    pass their own ``runner`` to :func:`observe_gpu`).
-    """
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=True,
-    )
-    return result.stdout
 
 
 def _parse_line(line: str) -> dict:
@@ -200,30 +184,7 @@ def _parse_line(line: str) -> dict:
     }
 
 
-def observe_gpu(
-    index: int = 0,
-    runner: Optional[Callable[..., str]] = None,
-    *,
-    nvml=None,
-    timeout: float = NVML_TIMEOUT_SECONDS,
-) -> Observation[list[dict]]:
-    """Observe VRAM for one explicitly selected GPU.
-
-    Reads NVML (``nvml`` injects an implementation), or ``nvidia-smi`` when
-    NVML fails; passing ``runner`` reads ``nvidia-smi`` only. A successful
-    observation contains zero or one row. A failure has ``data=None`` so
-    callers never mistake failed collection for an idle machine; a GPU index
-    the device list lacks is unavailable with a configuration-oriented
-    error. An NVML read that times out isn't retried through ``nvidia-smi``,
-    which would stall on the same driver.
-    """
-    if runner is not None:
-        return _observe_smi(index, runner)
-    return _bounded((index, id(nvml)), lambda deadline: _collect(index, nvml, deadline), timeout,
-                    gpu_scope(index))
-
-
-def _observe_smi(index: int, run: Callable[..., str]) -> Observation[list[dict]]:
+def _observe_smi(index: int, run: Callable[[list[str]], str]) -> Observation[list[dict]]:
     """The selected GPU's row from ``nvidia-smi``."""
     source = "nvidia-smi"
     scope = gpu_scope(index)

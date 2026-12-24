@@ -248,7 +248,7 @@ def test_append_jsonl_capped_prunes_to_last_n(tmp_path):
     p = tmp_path / "e.jsonl"
     for i in range(10):
         _util.append_jsonl_capped(p, {"i": i}, cap=5)
-    assert [r["i"] for r in _util.read_jsonl(p)] == [5, 6, 7, 8, 9]
+    assert [r["i"] for r in _util.iter_jsonl_newest_first(p)] == [9, 8, 7, 6, 5]
 
 
 def test_append_jsonl_capped_prunes_a_tenth_below_the_cap(tmp_path):
@@ -256,10 +256,10 @@ def test_append_jsonl_capped_prunes_a_tenth_below_the_cap(tmp_path):
     p = tmp_path / "e.jsonl"
     for i in range(21):
         _util.append_jsonl_capped(p, {"i": i}, cap=20)
-    assert [r["i"] for r in _util.read_jsonl(p)] == list(range(3, 21))
+    assert [r["i"] for r in _util.iter_jsonl_newest_first(p)] == list(range(20, 2, -1))
     for i in range(21, 23):
         _util.append_jsonl_capped(p, {"i": i}, cap=20)
-    assert len(_util.read_jsonl(p)) == 20
+    assert len(p.read_text().splitlines()) == 20
 
 
 def test_append_jsonl_capped_prune_drops_unparsable_lines(tmp_path):
@@ -282,7 +282,7 @@ def test_bytes_to_mb_reports_unreadable_sizes_as_none():
     assert _util.bytes_to_mb(300 * 1024**2) == 300
 
 
-def test_read_jsonl_skips_bad_lines(tmp_path):
+def test_iter_jsonl_newest_first_skips_bad_lines(tmp_path):
     p = tmp_path / "e.jsonl"
     p.write_text('{"a":1}\nGARBAGE\n{"a":2}\n')
-    assert _util.read_jsonl(p) == [{"a": 1}, {"a": 2}]
+    assert list(_util.iter_jsonl_newest_first(p)) == [{"a": 2}, {"a": 1}]

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from _fakes import FakeResidencyBackend, on_disk
+from _fakes import FakeResidencyBackend, gpu_fn, on_disk
 from vram_mcp import audit, claims, core, server
 from vram_mcp.observations import Observation
 from vram_mcp.ollama import OllamaClient
@@ -177,8 +177,8 @@ def test_ensure_free_observes_claim_added_during_first_candidate_unload(
 
     def gpu_reading():
         free = next(readings)
-        return [{"index": 0, "free_mb": free, "used_mb": 24000 - free,
-                 "total_mb": 24000}]
+        return gpu_fn([{"index": 0, "free_mb": free, "used_mb": 24000 - free,
+                        "total_mb": 24000}])()
 
     result = core.ensure_free(
         12, gpu_reading, backend, settle=0.5, sleep=lambda _seconds: None,
@@ -292,9 +292,8 @@ def test_failed_readonly_ollama_observation_preserves_audit_baseline(
 
     def status(loaded, observation):
         return {
-            "gpus": [], "loaded": loaded, "other_processes": None,
+            "gpus": [], "loaded": loaded,
             "observations": {"ollama": observation.metadata()},
-            "pressure": {"free_mb": None, "state": "unknown"},
         }
 
     first = Observation(

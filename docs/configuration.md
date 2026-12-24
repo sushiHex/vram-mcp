@@ -140,11 +140,10 @@ reported as `totals.non_local_mb`; per-process readings only attribute it, so
 memory no visible process accounts for still counts, and an adapter whose
 counter cannot be read is unavailable rather than idle. Every process WDDM
 reports on the adapter is in the table; one NVML did not list appears with
-`kind: "wddm"`. The counter query opens once per server, which
-takes about half a second on the first status call; later reads take well
+`kind: "wddm"`. The counter query opens once per server; later reads take well
 under a millisecond. The observation's `device` is the GPU's PCI address, from
 the same NVML session as its processes. Identity is then read through ctypes,
-with no subprocess: names from one Toolhelp snapshot, command lines from
+with no subprocess: names from `NtQuerySystemInformation`, command lines from
 `NtQueryInformationProcess`. A process Windows denies to a non-elevated server,
 such as `dwm.exe`, keeps its name but has `cmdline: null`. Exited processes
 remain in the inventory with `name: null` and `cmdline: null`.

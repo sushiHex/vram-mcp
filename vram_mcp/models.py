@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .validation import nonblank_text
+
 
 def canonical_model(model: str) -> str:
     """Return a case-insensitive Ollama coordination key.
@@ -12,11 +14,7 @@ def canonical_model(model: str) -> str:
     namespace are removed. A registry port is only meaningful before the final
     path component, so it never creates a model tag.
     """
-    if not isinstance(model, str):
-        raise ValueError("model must be a non-blank string")
-    model = model.strip()
-    if not model:
-        raise ValueError("model must be a non-blank string")
+    model = nonblank_text(model, "model")
     lowered = model.lower()
     for scheme in ("https://", "http://"):
         if lowered.startswith(scheme):

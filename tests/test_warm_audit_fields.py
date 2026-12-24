@@ -268,7 +268,7 @@ def warmed(monkeypatch, tmp_path):
         "gpus": [], "loaded": [], "free_mb": 20000, "pressure": {},
         "observations": {"gpu": {"status": "unavailable", "error": _SECRET},
                          "wddm": {"status": "available"}}})
-    monkeypatch.setattr(server, "_active_claims", lambda: ([], True))
+    monkeypatch.setattr(server, "_active_claims", lambda: [])
     monkeypatch.setattr(server._ollama, "observe_tags",
                         lambda: Observation({"m:latest": 4000}, "sizes"))
     # change_residency binds time.monotonic as a default argument, so inject the

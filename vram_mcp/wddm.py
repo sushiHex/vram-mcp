@@ -33,7 +33,6 @@ everywhere. Tests inject the adapter list and the counter samples.
 from __future__ import annotations
 
 import ctypes
-import functools
 import re
 import threading
 import time
@@ -45,6 +44,7 @@ from typing import Callable, Optional
 from . import nvml as _nvml
 from ._util import bytes_to_mb
 from .observations import Observation, gpu_scope
+from .winproc import library
 
 Address = tuple[int, int, int]   # PCI bus, device, function
 Sample = tuple[str, int, int]    # PDH instance name, counter status, value
@@ -374,18 +374,6 @@ _PDH_MORE_DATA = 0x800007D2
 _PDH_NO_DATA = 0x800007D5
 
 
-@functools.cache
-def _library(name: str):
-    """One handle per DLL for the process. Each ``WinDLL`` builds its own
-    function-pointer class and cyclic cache, so loading per call, as the
-    once-a-second paging sampler would, leaves garbage every second.
-    A failed load raises and is not cached."""
-    try:
-        return ctypes.WinDLL(name)
-    except (AttributeError, OSError) as exc:   # AttributeError: not Windows
-        raise OSError(f"{name} is unavailable: {exc}") from exc
-
-
 def _check(status: int, call: str) -> None:
     if status:
         raise OSError(f"{call} failed with status 0x{status & 0xFFFFFFFF:08X}")
@@ -395,7 +383,7 @@ def _check(status: int, call: str) -> None:
 def _open_adapters():
     """``(query, [(luid, handle), ...])`` for every WDDM adapter, open for the
     block. ``query(handle, type, value)`` fills ``value``; False if it failed."""
-    gdi32 = _library("gdi32")
+    gdi32 = library("gdi32")
     count = _EnumAdapters2(0, None)
     _check(gdi32.D3DKMTEnumAdapters2(ctypes.byref(count)), "D3DKMTEnumAdapters2")
     infos = (_AdapterInfo * count.NumAdapters)()
@@ -474,7 +462,7 @@ class CounterReader:
                 raise
 
     def _open(self) -> None:
-        pdh = _library("pdh")
+        pdh = library("pdh")
         for function in ("PdhOpenQueryW", "PdhAddEnglishCounterW",
                          "PdhCollectQueryData", "PdhGetFormattedCounterArrayW",
                          "PdhCloseQuery"):

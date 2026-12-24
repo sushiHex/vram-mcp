@@ -5,7 +5,7 @@ import json
 import requests
 
 from vram_mcp import claims, winproc
-from vram_mcp.observations import Observation
+from vram_mcp.observations import Observation, gpu_scope
 
 
 def on_disk(path):
@@ -16,9 +16,22 @@ def on_disk(path):
 def kill_owner(operation_id):
     """Simulate an operation owner dying unfinished: its OS lock goes, its
     ledger record stays. Unknown ids are ignored."""
-    fd = claims._OPERATION_LOCKS.pop(operation_id, None)
-    if fd is not None:
-        claims._release_operation_lock(fd)
+    claims._release_owner(operation_id)
+
+
+def gpu_fn(rows):
+    """gpu_status_fn reporting ``rows`` for the selected GPU."""
+    return lambda: Observation(rows, "gpu", scope=gpu_scope(0))
+
+
+def procs_fn(rows, total_mb=None):
+    """procinfo_fn reporting ``rows``. Their non-local total defaults to the
+    sum of the rows; the platform reads non-local memory either way."""
+    if total_mb is None:
+        total_mb = sum(p.get("non_local_mb") or 0 for p in rows)
+    return lambda: Observation(list(rows), "procs", scope=gpu_scope(0),
+                               coverage={"non_local_memory": True},
+                               totals={"non_local_mb": total_mb})
 
 
 class FakeResponse:
@@ -46,7 +59,7 @@ def fake_winproc(monkeypatch, names, cmdlines=None):
         calls.append(pid)
         return cmdlines.get(pid)
 
-    monkeypatch.setattr(winproc, "process_names", lambda: dict(names))
+    monkeypatch.setattr(winproc, "process_names", lambda wanted=None: dict(names))
     monkeypatch.setattr(winproc, "command_line", command_line)
     return calls
 
@@ -78,9 +91,6 @@ class FakeResidencyBackend:
             return Observation.unavailable(
                 "ollama:/api/ps", "transport down", scope=self.base_url)
         return Observation(list(self.rows), "ollama:/api/ps", scope=self.base_url)
-
-    def ps(self):
-        return list(self.rows)
 
     def change_residency(self, model, keep_alive, *, resident, **_request):
         self.calls.append((model, keep_alive, resident))

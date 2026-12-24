@@ -1,8 +1,7 @@
 """Tests for the thin wiring in vram_mcp.server.
 
-The server module is the only one that imports ``mcp``; it is skipped rather
-than failed where that package is absent, so the pure-module suite still runs
-anywhere. Every audit call here is monkeypatched: these tests must never touch
+The server module is the only one that imports ``mcp``; a missing or broken SDK
+fails these tests rather than skipping them. Every audit call here is monkeypatched: these tests must never touch
 the real ``~/.cache/vram-mcp`` files.
 """
 import json
@@ -10,7 +9,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from _fakes import FakeResidencyBackend, kill_owner
+from _fakes import FakeResidencyBackend, FakeResponse, gpu_fn, procs_fn
 from vram_mcp import core, server, wddm
 from vram_mcp.observations import Observation, gpu_scope
 
@@ -53,14 +52,13 @@ def audit_spy(monkeypatch):
     return calls
 
 
-def _status(gpus, loaded=(), procs=()):
-    return {
-        "gpus": list(gpus), "loaded": list(loaded),
-        "other_processes": list(procs),
-        "observations": {"ollama": Observation(list(loaded), "ollama", scope="ollama").metadata()},
-        "pressure": {"free_mb": None if not gpus else 500,
-                     "non_local_mb": 0, "state": "ok"},
-    }
+def _status(free_mb=None, loaded=(), **pressure):
+    """A real combined status, with ``pressure`` fields overridden."""
+    gpus = [] if free_mb is None else [
+        {"uuid": "GPU-1", "total_mb": 24576, "used_mb": 24576 - free_mb, "free_mb": free_mb}]
+    status = _REAL_COMBINED_STATUS(gpu_fn(gpus), FakeResidencyBackend(loaded))
+    status["pressure"].update(pressure)
+    return status
 
 
 def test_the_server_announces_its_own_version():
@@ -70,19 +68,41 @@ def test_the_server_announces_its_own_version():
     assert (options.server_name, options.server_version) == ("vram-mcp", vram_mcp.__version__)
 
 
+def test_a_snapshot_reads_each_runner_once(monkeypatch):
+    asked = []
+    monkeypatch.setattr(server, "runner_pid_map", lambda: {"a:latest": 7, "b:latest": 7, "c:latest": 3})
+    monkeypatch.setattr(server._nvml, "nvml_busy_map",
+                        lambda pids, index: asked.append(pids) or {3: False, 7: True})
+    snap = server._snapshot()
+    assert asked == [[3, 7]]
+    assert [snap.busy_for(name) for name in ("a:latest", "b:latest", "c:latest")] == [True, True, False]
+
+
 def test_run_detection_skips_sample_when_gpu_data_absent(audit_spy):
     """list_loaded() deliberately skips the nvidia-smi spawn, so its status has
     no GPU rows. Recording {free_mb: None, used_mb: 0, total_mb: 0} would write
     a fiction AND burn the shared throttle slot, dropping the next REAL sample.
     Detection still has to run — only the sample is skipped."""
-    server._run_detection(_status(gpus=[], loaded=[{"name": "m", "size_vram_mb": 8000}]))
+    server._run_detection(_status(loaded=[{"name": "m"}]))
     assert audit_spy["sample"] == []      # no fake zeros, no throttle slot burned
     assert len(audit_spy["detect"]) == 1  # holder diff still ran
 
 
+@pytest.mark.parametrize("missing", [None, "compute_processes", "graphics_processes"])
+def test_run_detection_compares_processes_only_when_both_lists_were_read(audit_spy, missing):
+    """Holders from an unread list would be recorded as gone."""
+    status = _status()
+    status["other_processes"] = []
+    status["observations"]["processes"] = {
+        "scope": gpu_scope(0), "observed_at": "2026-01-01T00:00:00+00:00",
+        "coverage": {"compute_processes": True, "graphics_processes": True} | (
+            {missing: False} if missing else {})}
+    server._run_detection(status)
+    assert len(audit_spy["detect"]) == (1 if missing else 2)  # the models, then the processes
+
+
 def test_run_detection_samples_when_gpu_data_present(audit_spy):
-    server._run_detection(_status(
-        gpus=[{"used_mb": 20000, "total_mb": 24576}], loaded=[]))
+    server._run_detection(_status(free_mb=500))
     assert len(audit_spy["sample"]) == 1
     assert audit_spy["sample"][0]["total_mb"] == 24576
 
@@ -91,11 +111,8 @@ def test_run_detection_samples_the_unexplained_spill_not_the_raw_non_local(audit
     """A deliberately CPU-offloaded model shows up as its runner's Non Local
     Usage. Recording that as spill would make trend() report the GPU 'spilling
     to system RAM' for the whole life of a normal 32B load."""
-    status = _status(gpus=[{"used_mb": 23768, "total_mb": 24576}])
-    status["pressure"] = {"free_mb": 559, "non_local_mb": 3950,
-                          "explained_offload_mb": 3906,
-                          "unexplained_spill_mb": 44, "state": "degraded"}
-    server._run_detection(status)
+    server._run_detection(_status(free_mb=559, non_local_mb=3950, explained_offload_mb=3906,
+                                  unexplained_spill_mb=44, state="degraded"))
     sample = audit_spy["sample"][0]
     assert sample["spill_mb"] == 44
     # the conflated figure must not be persisted under its old name
@@ -172,12 +189,9 @@ def test_trend_empty_window_names_missing_gpu_readings_as_a_cause(monkeypatch):
 
 
 def _idle_status_sources(monkeypatch):
-    monkeypatch.setattr(server, "_gpu_reading",
-                        lambda: [{"index": 0, "total_mb": 24576,
-                                  "used_mb": 4000, "free_mb": 20576}])
-    monkeypatch.setattr(server, "_procinfo_table",
-                        lambda: Observation([], "procs",
-                                            coverage={"non_local_memory": True}))
+    monkeypatch.setattr(server, "_gpu_reading", gpu_fn([
+        {"index": 0, "total_mb": 24576, "used_mb": 4000, "free_mb": 20576}]))
+    monkeypatch.setattr(server, "_procinfo_table", procs_fn([]))
     monkeypatch.setattr(server, "_ollama", FakeResidencyBackend())
     monkeypatch.setattr(server, "_run_detection", lambda status: None)
 
@@ -209,12 +223,10 @@ def test_status_summary_names_runtimes_outside_the_configured_ollama(monkeypatch
     """The 2026-10-27 case: another Ollama's runner held 18.7 GB under a claim,
     `loaded` was empty, and an agent proposed killing it."""
     _idle_status_sources(monkeypatch)
-    monkeypatch.setattr(server, "_gpu_reading",
-                        lambda: [{"index": 0, "total_mb": 24576,
-                                  "used_mb": 21374, "free_mb": 2953}])
-    monkeypatch.setattr(server, "_procinfo_table", lambda: Observation(
-        [{"pid": 86776, "size_mb": None, "name": "llama-server.exe", "kind": "compute"}],
-        "procs", coverage={"non_local_memory": True}))
+    monkeypatch.setattr(server, "_gpu_reading", gpu_fn([
+        {"index": 0, "total_mb": 24576, "used_mb": 21374, "free_mb": 2953}]))
+    monkeypatch.setattr(server, "_procinfo_table", procs_fn([
+        {"pid": 86776, "size_mb": None, "name": "llama-server.exe", "kind": "compute"}]))
     monkeypatch.setattr(server, "_paging", _StubPaging())
 
     status = server._vram_status_impl()
@@ -242,8 +254,8 @@ def test_summary_names_an_unreadable_ledger_with_nothing_loaded(monkeypatch, imp
 
 def _stub_full_status(monkeypatch, rows, detection_seen=None):
     """Make _full_status return a fixed payload; record what detection sees."""
-    status = {"gpus": [], "loaded": [], "free_mb": 20000, "pressure": {},
-              "observations": {}, "other_processes": rows}
+    status = {**_status(), "other_processes": rows, "unmonitored_runtimes": []}
+    status["observations"]["coordination"] = Observation(True, "claims").metadata()
     monkeypatch.setattr(server, "_full_status", lambda: status)
     monkeypatch.setattr(
         server, "_run_detection",
@@ -319,26 +331,26 @@ def test_sdk_accepts_cmdline_chars(good):
     assert args.model_dump_one_level() == {"cmdline_chars": good}
 
 
-@pytest.mark.parametrize("bad", [-1, True, False, 1.5, "160"])
-def test_invalid_cmdline_chars_is_refused_without_collecting_status(monkeypatch, bad):
-    def boom():
-        raise AssertionError("_full_status must not run")
-    monkeypatch.setattr(server, "_full_status", boom)
-    result = server._vram_status_impl(cmdline_chars=bad)
-    assert result["ok"] is False
-    assert result["outcome"] == "refused"
-    assert result["summary"]
-
-
 # ---- warm() admission ------------------------------------------------------
+
+def _device(monkeypatch, free_mb=None, loaded=(), gpu_error=None):
+    """What warm() reads of the device and its residency."""
+    gpu = {"status": "available"} if gpu_error is None else {
+        "status": "unavailable", "error": gpu_error}
+    monkeypatch.setattr(core, "combined_status", lambda *a, **k: {
+        "loaded": loaded, "free_mb": free_mb, "observations": {"gpu": gpu}})
+
+
+def _sizes(monkeypatch, sizes):
+    monkeypatch.setattr(server._ollama, "observe_tags", lambda: Observation(sizes, "sizes"))
+
 
 @pytest.fixture
 def warm_env(monkeypatch):
     """A GPU with 20 GB free and one 8 GB reservation held by another session."""
-    monkeypatch.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": [], "free_mb": 20000, "pressure": {}, "observations": {}})
-    monkeypatch.setattr(server, "_active_claims", lambda: (
-        [{"kind": "reservation", "gb": 8, "owner": "trainer", "purpose": "sd"}], True))
+    _device(monkeypatch, 20000)
+    monkeypatch.setattr(server, "_active_claims", lambda: [
+        {"kind": "reservation", "gb": 8, "owner": "trainer", "purpose": "sd"}])
     monkeypatch.setattr(server._ollama, "change_residency", lambda model, keep_alive, **kwargs: {
         "ok": True, "outcome": "succeeded", "detail": "Residency verified"})
     return monkeypatch
@@ -359,7 +371,7 @@ def test_warm_with_unverifiable_size_is_refused_while_a_reservation_needs_headro
     """A size missing from /api/tags is unknown, not small. A 20 GB model must
     not sail through an 8 GB reservation on a size nobody read."""
     calls = _record_residency(warm_env)
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({}, "sizes"))
+    _sizes(warm_env, {})
     result = server._warm_impl("qwen3:32b", "5m", "tester", False)
     assert result["outcome"] == "refused"
     assert result["reason"] == "size_unknown"
@@ -371,11 +383,9 @@ def test_warm_with_unknown_free_memory_is_refused_without_a_request(warm_env):
     """#46: nvidia-smi returned no GPU, so the fit was never checked, yet the
     load was sent. The refusal carries the observation error behind it."""
     calls = _record_residency(warm_env)
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": [], "free_mb": None, "pressure": {},
-        "observations": {"gpu": {"status": "unavailable", "error": "nvidia-smi found no GPU"}}})
-    warm_env.setattr(server, "_active_claims", lambda: ([], True))
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"phi4-mini:latest": 2500}, "sizes"))
+    _device(warm_env, gpu_error="nvidia-smi found no GPU")
+    warm_env.setattr(server, "_active_claims", lambda: [])
+    _sizes(warm_env, {"phi4-mini:latest": 2500})
     result = server._warm_impl("phi4-mini", "5m", "tester", False)
     _validate_tool_output("warm", result)
     assert result["outcome"] == "refused"
@@ -400,7 +410,7 @@ def test_warm_counts_the_requested_context_in_admission(warm_env):
     """#44: a 4 GB model fits the 11.8 GB headroom left by an 8 GB
     reservation, but not with the 8 GB KV cache a 64K context adds."""
     calls = _record_residency(warm_env)
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 4000}, "sizes"))
+    _sizes(warm_env, {"m:latest": 4000})
     warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
 
     small = server._warm_impl("m", "5m", "tester", False)
@@ -419,8 +429,8 @@ def test_warm_counts_the_requested_context_in_admission(warm_env):
 
 def test_warm_forwards_num_ctx_and_reports_the_estimate_as_unverified(warm_env):
     calls = _record_residency(warm_env)
-    warm_env.setattr(server, "_active_claims", lambda: ([], True))
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 4000}, "sizes"))
+    warm_env.setattr(server, "_active_claims", lambda: [])
+    _sizes(warm_env, {"m:latest": 4000})
     warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=8192)
     assert result["ok"] is True
@@ -432,7 +442,7 @@ def test_warm_forwards_num_ctx_and_reports_the_estimate_as_unverified(warm_env):
 
 def test_warm_with_num_ctx_and_no_metadata_says_so_instead_of_guessing(warm_env):
     calls = _record_residency(warm_env)
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 4000}, "sizes"))
+    _sizes(warm_env, {"m:latest": 4000})
     warm_env.setattr(server._ollama, "observe_show", lambda model: Observation(
         None, "ollama:/api/show", error="Ollama unavailable or invalid response"), raising=False)
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=65536)
@@ -453,9 +463,8 @@ def test_warm_resident_at_another_context_is_a_new_load(warm_env, context_length
     row = {"name": "m:latest", "size_vram_mb": 4000}
     if context_length is not None:
         row["context_length"] = context_length
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "loaded": [row], "free_mb": 20000, "observations": {}})
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 4000}, "sizes"))
+    _device(warm_env, 20000, [row])
+    _sizes(warm_env, {"m:latest": 4000})
     warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=65536)
     assert result["reason"] == "insufficient_headroom"
@@ -463,50 +472,44 @@ def test_warm_resident_at_another_context_is_a_new_load(warm_env, context_length
 
 def test_warm_resident_at_the_requested_context_needs_no_capacity(warm_env):
     _record_residency(warm_env)
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "loaded": [{"name": "m:latest", "size_vram_mb": 12000, "context_length": 65536}],
-        "free_mb": 100, "observations": {}})
+    _device(warm_env, 100, [{"name": "m:latest", "size_vram_mb": 12000, "context_length": 65536}])
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=65536)
     assert result["ok"] is True
     assert result["reason"] == "already_resident"
 
 
-@pytest.mark.parametrize("num_ctx", [0, -1, True, 1.5, "4096", server._MAX_NUM_CTX + 1])
-def test_warm_refuses_an_invalid_num_ctx(num_ctx):
-    result = server._warm_impl("m", "5m", "tester", True, num_ctx=num_ctx)
-    assert result["outcome"] == "refused"
-    assert result["reason"] == "invalid_num_ctx"
+@pytest.mark.parametrize("field, bad", [
+    *(("num_ctx", v) for v in (0, -1, True, 1.5, "4096", server._MAX_NUM_CTX + 1)),
+    *(("timeout_seconds", v) for v in (0, -1, True, "300", float("nan"), float("inf"),
+                                       server._MAX_LOAD_TIMEOUT + 1)),
+    *(("num_parallel", v) for v in (0, -1, True, 1.5, "2", server._MAX_NUM_PARALLEL + 1)),
+    ("strict_fit", "banana"), ("strict_fit", None),
+])
+def test_sdk_rejects_an_invalid_warm_argument(field, bad):
+    metadata = server.mcp._tool_manager.get_tool("warm").fn_metadata
+    with pytest.raises(ValidationError):
+        metadata.arg_model.model_validate({"model": "m", field: bad})
 
 
-@pytest.mark.parametrize("timeout", [0, -1, True, "300", float("nan"), float("inf"),
-                                     server._MAX_LOAD_TIMEOUT + 1])
-def test_warm_refuses_an_invalid_timeout(timeout):
-    result = server._warm_impl("m", "5m", "tester", True, timeout_seconds=timeout)
-    assert result["outcome"] == "refused"
-    assert result["reason"] == "invalid_timeout"
-
-
-def test_warm_timeout_reaches_the_request_and_its_lease_outlasts_it(warm_env):
+def test_warm_timeout_reaches_the_request_and_its_lease(warm_env):
     calls = _record_residency(warm_env)
     leases = []
     begin = server._claims.begin_operation
 
     def spy(*args, **kwargs):
-        leases.append(kwargs.get("lease_seconds"))
+        leases.append(kwargs["request_timeout"])
         return begin(*args, **kwargs)
 
     warm_env.setattr(server._claims, "begin_operation", spy)
     server._warm_impl("m", "5m", "tester", True, timeout_seconds=600)
     server._warm_impl("m", "5m", "tester", True)
-    assert [call["timeout"] for call in calls] == [600, server._LOAD_TIMEOUT]
-    assert leases[0] > 600
-    assert leases[1] >= server._claims._OPERATION_LEASE_SECONDS
+    assert [call["timeout"] for call in calls] == leases == [600, server._LOAD_TIMEOUT]
 
 
 def test_a_warm_timeout_is_not_masked_by_the_admission_reason(warm_env):
     """The admission verdict ("fits") used to overwrite the result's reason, so
     a slow load read as a fit and its operation recorded no cause."""
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 1000}, "sizes"))
+    _sizes(warm_env, {"m:latest": 1000})
     warm_env.setattr(server._ollama, "change_residency", lambda model, keep_alive, **kwargs: {
         "ok": False, "outcome": "unknown", "reason": "load_timeout", "resident": None,
         "detail": "Ollama did not answer within 110 s"})
@@ -528,11 +531,9 @@ def test_a_warm_timeout_is_not_masked_by_the_admission_reason(warm_env):
 @pytest.fixture
 def strict_env(warm_env):
     """10 GB free, nothing reserved, a 4 GB model whose 64K cache is 8 GB."""
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": [], "free_mb": 10000, "pressure": {},
-        "observations": {"gpu": {"status": "available"}}})
-    warm_env.setattr(server, "_active_claims", lambda: ([], True))
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 4000}, "sizes"))
+    _device(warm_env, 10000)
+    warm_env.setattr(server, "_active_claims", lambda: [])
+    _sizes(warm_env, {"m:latest": 4000})
     warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
     warm_env.setattr(server, "_FIT_MARGIN_MB", 1024)
     return warm_env
@@ -568,8 +569,7 @@ def test_strict_fit_needs_num_ctx_even_for_a_resident_model(strict_env, loaded):
     """A refresh without num_ctx asks for the server's default context, which
     can reload a resident model; residency is no exemption."""
     calls = _record_residency(strict_env)
-    strict_env.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": loaded, "free_mb": 10000, "pressure": {}, "observations": {}})
+    _device(strict_env, 10000, loaded)
     result = server._warm_impl("m", "5m", "tester", False, strict_fit=True)
     _validate_tool_output("warm", result)
     assert result["outcome"] == "refused"
@@ -581,24 +581,14 @@ def test_strict_fit_needs_num_ctx_even_for_a_resident_model(strict_env, loaded):
 class _OllamaHTTP:
     """A stand-in HTTP session, so the real OllamaClient parses every reply."""
 
-    class _Reply:
-        def __init__(self, payload):
-            self._payload = payload
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return self._payload
-
     def __init__(self, routes):
         self.routes = routes
 
     def get(self, url, timeout=None):
-        return self._Reply(self.routes[url.rsplit("/api", 1)[1]])
+        return FakeResponse(json_data=self.routes[url.rsplit("/api", 1)[1]])
 
     def post(self, url, json=None, timeout=None):
-        return self._Reply(self.routes[url.rsplit("/api", 1)[1]])
+        return self.get(url)
 
 
 @pytest.mark.parametrize("ps_context, requested, reason", [
@@ -634,9 +624,7 @@ def test_the_resident_context_reaches_warm_admission_from_ollama(
 
 def test_strict_fit_refuses_unknown_free_memory_without_offering_force(strict_env):
     calls = _record_residency(strict_env)
-    strict_env.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": [], "free_mb": None, "pressure": {},
-        "observations": {"gpu": {"status": "unavailable", "error": "nvidia-smi found no GPU"}}})
+    _device(strict_env, gpu_error="nvidia-smi found no GPU")
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=8192, strict_fit=True)
     assert result["reason"] == "free_unknown"
     assert "nvidia-smi found no GPU" in result["detail"]
@@ -651,13 +639,6 @@ def test_strict_fit_cannot_be_forced(strict_env):
     assert result["outcome"] == "refused"
     assert result["reason"] == "strict_fit_forced"
     assert calls == []
-
-
-@pytest.mark.parametrize("strict_fit", [1, "true", None])
-def test_warm_refuses_a_non_boolean_strict_fit(strict_fit):
-    result = server._warm_impl("m", "5m", "tester", False, strict_fit=strict_fit)
-    assert result["outcome"] == "refused"
-    assert result["reason"] == "invalid_strict_fit"
 
 
 def test_num_parallel_multiplies_the_kv_estimate_and_is_reported(strict_env):
@@ -675,13 +656,6 @@ def test_num_parallel_defaults_to_one_slot(strict_env):
     assert result["num_parallel"] == 1
 
 
-@pytest.mark.parametrize("num_parallel", [0, -1, True, 1.5, "2", server._MAX_NUM_PARALLEL + 1])
-def test_warm_refuses_an_invalid_num_parallel(num_parallel):
-    result = server._warm_impl("m", "5m", "tester", True, num_parallel=num_parallel)
-    assert result["outcome"] == "refused"
-    assert result["reason"] == "invalid_num_parallel"
-
-
 def test_the_fit_margin_setting_defaults_to_the_tight_threshold(monkeypatch):
     monkeypatch.delenv("VRAM_MCP_FIT_MARGIN_MB", raising=False)
     assert server._fit_margin_setting() == core.TIGHT_MB
@@ -697,21 +671,14 @@ def test_overriding_unknown_free_memory_is_explicit_and_audited(warm_env):
     audit = []
     warm_env.setattr(server._audit, "log_action", lambda **kwargs: audit.append(kwargs))
     calls = _record_residency(warm_env)
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": [], "free_mb": None, "pressure": {}, "observations": {}})
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"m:latest": 1000}, "sizes"))
+    _device(warm_env)
+    _sizes(warm_env, {"m:latest": 1000})
     refused = server._warm_impl("m", "5m", "tester", False)
     forced = server._warm_impl("m", "5m", "tester", True)
     assert refused["reason"] == "free_unknown" and calls[0]["model"] == "m:latest"
     assert len(calls) == 1 and forced["ok"] is True
     assert [(e["outcome"], e["force"]) for e in audit] == [("refused", False), ("succeeded", True)]
     assert "free_unknown" in audit[0]["detail"] or "Free VRAM is unknown" in audit[0]["detail"]
-
-
-@pytest.mark.parametrize("timeout", [server._LOAD_TIMEOUT, server._MAX_LOAD_TIMEOUT, 0.5])
-def test_an_operation_lease_outlasts_its_request(timeout):
-    assert server._lease_for(timeout) > timeout
-    assert server._lease_for(timeout) >= server._claims._OPERATION_LEASE_SECONDS
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "nan", "abc", str(10 ** 6)])
@@ -729,7 +696,7 @@ def test_the_load_timeout_setting_defaults_to_110_seconds(monkeypatch):
 
 
 def test_warm_allowed_with_a_verified_size_is_distinguishable(warm_env):
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({"qwen3:32b": 1900}, "sizes"))
+    _sizes(warm_env, {"qwen3:32b": 1900})
     result = server._warm_impl("qwen3:32b", "5m", "tester", False)
     assert result["ok"] is True
     assert result["reason"] == "fits"
@@ -740,7 +707,7 @@ def test_warm_allowed_with_a_verified_size_is_distinguishable(warm_env):
 def test_warm_forced_reports_no_admission_verdict(warm_env):
     """force=True skips the check entirely; claiming a size was verified (or
     wasn't) would describe a check that never ran."""
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation({}, "sizes"))
+    _sizes(warm_env, {})
     result = server._warm_impl("qwen3:32b", "5m", "tester", True)
     assert result["ok"] is True
     assert result["size_verified"] is None
@@ -796,30 +763,19 @@ def test_coordination_tools_publish_and_validate_stable_outputs(monkeypatch):
     _validate_tool_output("list_claims", list_result)
     assert list_result["operations"] == []
 
-    monkeypatch.setattr(server, "_gpu_reading", lambda: [{"free_mb": 4096}])
+    monkeypatch.setattr(server, "_gpu_reading", gpu_fn([{"free_mb": 4096}]))
     ensure_result = server._ensure_free_impl(1, False, "tester")
     _validate_tool_output("ensure_free", ensure_result)
-
-    attempt_result = server._ensure_free_result({
-        "ok": False, "outcome": "refused", "summary": "refused",
-        "attempts": [{"model": "attempt", "ok": False, "outcome": "refused",
-                       "summary": "refused"}],
-    })
-    validated_attempt = _validate_tool_output("ensure_free", attempt_result)
-    assert validated_attempt.model_dump()["attempts"][0]["claims"] is None
 
 
 def test_coordination_refusal_fields_survive_structured_output(monkeypatch):
     monkeypatch.setattr(server, "_ollama", FakeResidencyBackend())
-    pending = server._claims.begin_operation("other", "warm", True)
-    try:
-        result = server._warm_impl("target", "5m", "tester", True)
-        _validate_tool_output("warm", result)
-        assert result["outcome"] == "refused"
-        assert result["reason"] == "capacity_pending"
-        assert result["scope"] == f"gpu:index={server._GPU_INDEX}"
-    finally:
-        server._claims.finish_operation(pending["operation_id"])
+    server._claims.begin_operation("other", "warm", True)
+    result = server._warm_impl("target", "5m", "tester", True)
+    _validate_tool_output("warm", result)
+    assert result["outcome"] == "refused"
+    assert result["reason"] == "capacity_pending"
+    assert result["scope"] == f"gpu:index={server._GPU_INDEX}"
 
 
 def test_malformed_claim_stays_visible_in_structured_protection_refusal():
@@ -839,13 +795,10 @@ def test_malformed_claim_stays_visible_in_structured_protection_refusal():
 
 
 def test_can_warm_free_mb_survives_structured_output(warm_env):
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "gpus": [], "loaded": [], "free_mb": 8000, "pressure": {}, "observations": {},
-    })
-    warm_env.setattr(server, "_active_claims", lambda: (
-        [{"kind": "reservation", "gb": 7, "owner": "trainer", "purpose": "sd"}], True))
-    warm_env.setattr(server._ollama, "observe_tags", lambda: Observation(
-        {"target:latest": 9000}, "sizes"))
+    _device(warm_env, 8000)
+    warm_env.setattr(server, "_active_claims", lambda: [
+        {"kind": "reservation", "gb": 7, "owner": "trainer", "purpose": "sd"}])
+    _sizes(warm_env, {"target:latest": 9000})
     result = server._warm_impl("target", "5m", "tester", False)
     _validate_tool_output("warm", result)
     assert result["reason"] == "insufficient_headroom"
@@ -858,12 +811,9 @@ def test_cleanup_warning_and_model_survive_structured_output(monkeypatch):
         raise OSError("cleanup unavailable")
     monkeypatch.setattr(server._claims, "finish_operation", fail_cleanup)
     result = server._unload_impl("warning", True, "tester")
-    try:
-        _validate_tool_output("unload", result)
-        assert result["model"] == "warning:latest"
-        assert "cleanup unavailable" in result["coordination_warning"]
-    finally:
-        kill_owner(result["operation_id"])
+    _validate_tool_output("unload", result)
+    assert result["model"] == "warning:latest"
+    assert "cleanup unavailable" in result["coordination_warning"]
 
 
 def test_action_audit_uses_reason_when_detail_is_empty(monkeypatch):
@@ -877,10 +827,8 @@ def test_action_audit_uses_reason_when_detail_is_empty(monkeypatch):
 
 
 def test_warm_resident_refresh_requires_no_additional_capacity(warm_env):
-    warm_env.setattr(core, "combined_status", lambda *a, **k: {
-        "loaded": [{"name": "llama3:latest", "size_vram_mb": 8192}],
-        "free_mb": 2048, "observations": {}})
-    warm_env.setattr(server, "_active_claims", lambda: ([{"kind": "reservation", "gb": 1}], True))
+    _device(warm_env, 2048, [{"name": "llama3:latest", "size_vram_mb": 8192}])
+    warm_env.setattr(server, "_active_claims", lambda: [{"kind": "reservation", "gb": 1}])
     result = server._warm_impl("llama3", "5m", "tester", False)
     assert result["ok"] is True
     assert result["model"] == "llama3:latest"
@@ -889,7 +837,7 @@ def test_warm_resident_refresh_requires_no_additional_capacity(warm_env):
 
 
 def test_warm_unknown_ledger_does_not_become_zero_reservations(warm_env):
-    warm_env.setattr(server, "_active_claims", lambda: ([], False))
+    warm_env.setattr(server, "_active_claims", lambda: None)
     result = server._warm_impl("llama3", "5m", "tester", False)
     assert result["outcome"] == "refused"
     assert result["reason"] == "observation_unavailable"

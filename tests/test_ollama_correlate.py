@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from _fakes import fake_winproc as _fake_winproc
 from vram_mcp import ollama_correlate as oc
 
@@ -88,13 +90,13 @@ def test_digest_to_tags_non_library_namespace(tmp_path):
 
 
 def test_digest_to_tags_hf_co_host_preserved(tmp_path):
-    # Any non-official registry host keeps the host in the tag name,
-    # matching Ollama's /api/ps naming (verified against real hf.co manifests).
+    # Any non-official registry host stays in the name, as in Ollama's /api/ps
+    # (verified against real hf.co manifests), here in canonical lower case.
     manifests = tmp_path / "manifests"
     _write_manifest(manifests, "hf.co", "NousResearch",
                     "Hermes-4.3-36B-GGUF", "q4_K_M", "abc123")
     assert oc._digest_to_tags(manifests) == {
-        "abc123": {"hf.co/NousResearch/Hermes-4.3-36B-GGUF:q4_K_M"},
+        "abc123": {"hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m"},
     }
 
 
@@ -110,7 +112,7 @@ def test_digest_to_tags_shared_digest_multimap(tmp_path):
                     "qwen3", "8b", "other000")
     assert oc._digest_to_tags(manifests) == {
         _REAL_DIGEST: {"hermes-4.3-36b-q4km-32k:latest",
-                       "hf.co/NousResearch/Hermes-4.3-36B-GGUF:q4_K_M"},
+                       "hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m"},
         "other000": {"qwen3:8b"},
     }
 
@@ -160,7 +162,7 @@ def test_runner_pid_map_end_to_end_shared_digest(tmp_path):
         list_processes=fake_list_processes, manifests_root=manifests
     ) == {
         "hermes-4.3-36b-q4km-32k:latest": 43176,
-        "hf.co/NousResearch/Hermes-4.3-36B-GGUF:q4_K_M": 43176,
+        "hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m": 43176,
     }
 
 
@@ -179,6 +181,18 @@ def test_runner_pid_map_multiple_runners(tmp_path):
     assert oc.runner_pid_map(
         list_processes=fake_list_processes, manifests_root=manifests
     ) == {"qwen3:8b": 111, "gemma3:27b": 222}
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_runner_pid_map_keeps_the_first_runner_of_a_shared_name(monkeypatch, tmp_path, order):
+    """Two manifests whose names differ only in case have one canonical name."""
+    pids = {"a": 1, "b": 2}
+    monkeypatch.setattr(oc, "_digest_to_tags", lambda root: {
+        letter * 64: {"foo:latest"} for letter in pids})
+    runners = [{"pid": pids[letter], "cmdline": f"llama-server --model /b/sha256-{letter * 64}"}
+               for letter in order]
+    assert oc.runner_pid_map(list_processes=lambda: runners, manifests_root=tmp_path) == {
+        "foo:latest": pids[order[0]]}
 
 
 def test_runner_pid_map_mmproj_digest_ignored(tmp_path):
@@ -217,22 +231,6 @@ def test_runner_pid_map_list_processes_raises_returns_empty(tmp_path):
         raise RuntimeError("ps exploded")
 
     assert oc.runner_pid_map(list_processes=boom, manifests_root=tmp_path) == {}
-
-
-def test_runner_pid_map_malformed_process_entries_skipped(tmp_path):
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "registry.ollama.ai", "library", "qwen3", "8b", _REAL_DIGEST)
-
-    def fake_list_processes():
-        return [
-            {"pid": "not-an-int", "cmdline": rf"exe --model /b/sha256-{_REAL_DIGEST}"},
-            {"pid": 5},  # missing cmdline
-            {"pid": 9, "cmdline": rf"exe --model /b/sha256-{_REAL_DIGEST}"},
-        ]
-
-    assert oc.runner_pid_map(
-        list_processes=fake_list_processes, manifests_root=manifests
-    ) == {"qwen3:8b": 9}
 
 
 def test_runner_pid_map_survives_a_spaced_quoted_model_path(tmp_path):

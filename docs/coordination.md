@@ -161,7 +161,7 @@ entry has this stable shape:
 | Field | Meaning |
 | --- | --- |
 | `operation_id` | Stable identifier for the mutation attempt. |
-| `model`, `kind`, `scope` | Canonical model, mutation kind (`warm` or `unload`), and selected GPU scope. |
+| `model`, `kind`, `scope` | Canonical model, mutation kind (`warm`, `unload` or `ensure_free`), and selected GPU scope. |
 | `started_at`, `expires_at`, `pending_until` | ISO timestamps. `pending_until` is the current retry boundary and normally equals `expires_at`. |
 | `lifecycle` | `in_flight` while the owner may still be doing backend work; `unknown` after the backend result could not be established; `unrecognized` for a record written by a newer vram-mcp whose state vocabulary this version lacks. |
 | `owner_live` | Whether the operation's OS owner lock is currently held. |
@@ -428,8 +428,8 @@ current observations.
 
 The response includes at most the 200 most recent raw samples and sets
 `samples_truncated` when more exist. Summary figures cover the queried retained
-samples, not just the returned raw subset; the implementation queries at most
-10,000 samples. Event retention can shorten the available history. An empty
+samples, not just the returned raw subset. Event retention can shorten the
+available history. An empty
 window is not evidence of stable memory, and a null latest reading is unknown.
 
 See [configuration](configuration.md) for sampling, retention, and the effects
