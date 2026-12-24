@@ -609,6 +609,42 @@ def test_retried_uncertain_spawn_keeps_capacity_and_never_claims_success(manager
     assert claims.list_claims()
 
 
+@pytest.mark.parametrize('step', ['renew', 'finish_operation'])
+def test_an_interrupted_load_settles_the_child_nobody_was_told_about(
+        manager, process, monkeypatch, step):
+    real = getattr(claims, step)
+    def interrupted(*args, **kwargs):
+        monkeypatch.setattr(claims, step, real)
+        raise KeyboardInterrupt
+    released, release = [], claims.release
+    monkeypatch.setattr(claims, 'release', lambda claim: released.append(claim) or release(claim))
+    monkeypatch.setattr(claims, step, interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        load(manager)
+    assert process.terminated and len(released) == 1 and claims.list_claims() == []
+    assert claims.list_coordination()['operations'] == []
+
+
+def test_an_interrupt_before_launch_still_releases_the_reservation(manager, monkeypatch, calls):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    manager.gpu_reading = lambda: Observation.unavailable('nvml', 'gone')
+    monkeypatch.setattr(claims, 'finish_operation', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        load(manager)
+    assert calls == [] and claims.list_claims() == []
+
+
+def test_an_interrupted_spawn_keeps_its_capacity(manager):
+    """Whether a child was created is unknown, so nothing may be released."""
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    manager.spawn = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        load(manager)
+    assert claims.list_claims() and claims.list_coordination()['operations']
+
+
 def test_monitor_failure_prevents_spawn_and_preserves_failed_outcome(manager, calls, monkeypatch):
     manager._monitor = True
     def fail(*args, **kwargs):

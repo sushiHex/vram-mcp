@@ -244,18 +244,28 @@ class KokoroLoader:
                     answer = _result('failed', 'refused', 'launch_failed')
                 elif not record['spawn_unknown']:
                     record['failure'] = 'launch_failed'
-                    if record['process'] is None:
-                        record['state'] = 'stopped'
-                    else:
-                        self._settle(record)
+                    self._settle(record)
+            except BaseException:
+                # An interrupted caller never learns the operation id, so the
+                # launch it can no longer stop must not outlive this call.
+                if record is not None:
+                    record['failure'] = 'launch_failed'
+                    self._settle(record)
+                raise
             finally:
+                # A record owns its reservation: settling it releases both.
+                if reservation is not None and record is None:
+                    try:
+                        claims.release(reservation)
+                    except Exception:
+                        answer = _result('unknown', 'cleanup_unknown', 'reservation_release_unproven')
                 # When startup cannot prove settlement the record keeps its
                 # OS-backed warm lease, even if its claim expired.
                 if operation is not None and operation['ok'] and (
                         record is None or record['state'] != 'cleanup_unknown'):
                     try:
                         self._finish_admission(record or {'admission': operation['operation_id']})
-                    except Exception:
+                    except BaseException as exc:
                         if record is None:
                             self._shutdown_required = True
                             answer = _result('unknown', 'cleanup_unknown',
@@ -263,13 +273,8 @@ class KokoroLoader:
                         else:
                             self._settle(record)
                             record['failure'] = 'admission_finalize_failed'
-                if reservation is not None and (record is None or (
-                        record['process'] is None and not record['spawn_unknown'])):
-                    try:
-                        claims.release(reservation)
-                    except Exception:
-                        if not self._shutdown_required:
-                            answer = _result('unknown', 'cleanup_unknown', 'reservation_release_unproven')
+                        if not isinstance(exc, Exception):
+                            raise
             if record is not None and (answer is None or record['state'] == 'cleanup_unknown'):
                 return self._view(handle, record)
             return answer
