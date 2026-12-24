@@ -275,6 +275,7 @@ def test_nvidia_smi_gets_only_what_remains_of_the_deadline(monkeypatch):
 
     monkeypatch.setattr(gpu, "_run", _raise(AssertionError))
     late = gpu.observe_gpu(0, nvml=Slow(), timeout=0.1)
+    time.sleep(0.1)     # a wait can end a tick before its deadline on a coarse clock
     release.set()
     assert late.error == "GPU reading did not finish within 0.1 s"
     assert _finish(nvml._reads["gpu"]).error == "NVML: OSError; no time left for nvidia-smi"
