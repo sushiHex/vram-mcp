@@ -102,7 +102,7 @@ def test_server_bare_unload_is_protected_by_latest_busy_mapping(
 ):
     backend = FakeResidencyBackend()
     monkeypatch.setattr(server, "_ollama", backend)
-    monkeypatch.setattr(server, "runner_pid_map", lambda: {"llama3.2:latest": 314})
+    monkeypatch.setattr(server, "runner_pid_map", lambda: {"llama3.2:latest": (314,)})
 
     def busy_map(pids, *, index):
         assert pids == [314]

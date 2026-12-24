@@ -70,7 +70,7 @@ def test_the_server_announces_its_own_version():
 
 def test_a_snapshot_reads_each_runner_once(monkeypatch):
     asked = []
-    monkeypatch.setattr(server, "runner_pid_map", lambda: {"a:latest": 7, "b:latest": 7, "c:latest": 3})
+    monkeypatch.setattr(server, "runner_pid_map", lambda: {"a:latest": (7,), "b:latest": (7, 3), "c:latest": (3,)})
     monkeypatch.setattr(server._nvml, "nvml_busy_map",
                         lambda pids, index: asked.append(pids) or {3: False, 7: True})
     snap = server._snapshot()
@@ -843,7 +843,10 @@ def test_warm_unknown_ledger_does_not_become_zero_reservations(warm_env):
     assert result["reason"] == "observation_unavailable"
 
 
-@pytest.mark.parametrize("keep_alive", ["0", "0s", "", "nonsense", "0m0s", "-5m"])
+@pytest.mark.parametrize("keep_alive", [
+    "0", "0s", "", "nonsense", "0m0s", "-5m", "5", "5m ", "1h-30m", None, 300,
+    "0.1ns", "0.0000000001s", "0.4ns0.4ns", "0.00100000000000us",   # zero, as Go reads them
+    "999us"])
 def test_warm_cannot_bypass_unload_protection_with_zero_duration(keep_alive):
     result = server._warm_impl("llama3", keep_alive, "tester", True)
     assert result["outcome"] == "refused"
@@ -894,3 +897,62 @@ def test_trend_summary_says_unknown_when_the_newest_sample_has_no_value(monkeypa
     result = server._trend_impl(1.0)
     assert result["latest_free_mb"] is None
     assert "now unknown" in result["summary"]
+
+
+def test_a_stalled_driver_refuses_an_unload_and_frees_its_slot(monkeypatch):
+    """``busy=None`` protects nothing, so no answer must not read as it."""
+    def stalled(pids, index):
+        raise server._nvml.Stalled("GPU reading did not finish within 5 s")
+
+    backend = FakeResidencyBackend()
+    monkeypatch.setattr(server, "_ollama", backend)
+    monkeypatch.setattr(server, "runner_pid_map", lambda: {"m:latest": (5,)})
+    monkeypatch.setattr(server._nvml, "nvml_busy_map", stalled)
+    refused = server._unload_impl("m", False, "me")
+    _validate_tool_output("unload", refused)
+    assert refused["outcome"] == "refused" and refused["detail"] == (
+        "Cannot tell whether the model is busy: GPU reading did not finish within 5 s; "
+        "force=True overrides protection")
+    assert backend.calls == [] and server._claims.list_coordination()["operations"] == []
+    assert server._unload_impl("m", True, "me")["ok"] and len(backend.calls) == 1
+
+
+def test_a_ledger_errors_text_is_returned_but_never_audited(monkeypatch):
+    """It can name a file under the user's profile, and the audit is kept (#50)."""
+    path = r"C:\Users\someone\claims.json.lock"
+    events = []
+    monkeypatch.setattr(server, "_AUDIT_ON", True)
+    monkeypatch.setattr(server._audit, "log_action", lambda **event: events.append(event))
+
+    def unreadable():
+        raise PermissionError(13, "Permission denied", path)
+
+    monkeypatch.setattr(server, "_snapshot", unreadable)
+    result = server._unload_impl("m", False, "me")
+    assert result["reason"] == "coordination_error" and "someone" in result["detail"]
+    assert events[0]["detail"] == "coordination_error"
+    assert "someone" not in repr(events)
+
+
+def test_an_unreachable_target_is_refused_in_structured_output(monkeypatch):
+    monkeypatch.setattr(server, "_gpu_reading", gpu_fn([{"free_mb": 4096, "total_mb": 24576}]))
+    result = server._ensure_free_impl(48, False, "me")
+    _validate_tool_output("ensure_free", result)
+    assert result["outcome"] == "refused" and result["reason"] == "exceeds_capacity"
+    assert "no models evicted" in result["summary"]
+
+
+@pytest.mark.parametrize("keep_alive", ["-1", "5m", "1h30m", "0.5h", "0h1s", "1ms", "0.001s"])
+def test_every_duration_that_keeps_a_model_loaded_is_accepted(keep_alive):
+    assert server._valid_keep_alive(keep_alive)
+
+
+def test_unloading_one_tag_respects_a_claim_on_another_of_the_same_runner(monkeypatch):
+    backend = FakeResidencyBackend()
+    monkeypatch.setattr(server, "_ollama", backend)
+    monkeypatch.setattr(server, "runner_pid_map", lambda: {"m:latest": (5,), "copy:latest": (5,)})
+    monkeypatch.setattr(server._nvml, "nvml_busy_map", lambda pids, index: {5: None})
+    held = server._claim_impl("copy", "another session", "work", 600)
+    refused = server._unload_impl("m", False, "me")
+    assert refused["outcome"] == "refused" and backend.calls == []
+    assert [c["claim_id"] for c in refused["claims"]] == [held["claim_id"]]

@@ -37,7 +37,7 @@ from typing import Optional
 
 from . import winproc
 from ._util import run_capture
-from .models import canonical_model
+from .models import RUNNER_NAMES, canonical_model, is_runner
 
 _BLOB_DIGEST_RE = re.compile(r"sha256-([0-9a-f]{64})", re.IGNORECASE)
 _MODEL_LAYER_MEDIA_TYPE = "application/vnd.ollama.image.model"
@@ -56,7 +56,7 @@ def _list_llama_server_processes_windows() -> list[dict]:
     try:
         out = []
         for pid, name in winproc.process_names().items():
-            if name.lower() != "llama-server.exe":
+            if not is_runner(name):
                 continue
             cmdline = winproc.command_line(pid)
             if cmdline is not None:
@@ -74,7 +74,7 @@ def _list_llama_server_processes_posix() -> list[dict]:
     out = []
     for line in stdout.splitlines()[1:]:
         line = line.strip()
-        if "llama-server" not in line:
+        if not any(name in line for name in RUNNER_NAMES):
             continue
         parts = line.split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
@@ -143,22 +143,23 @@ def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
     return mapping
 
 
-def runner_pid_map(*, list_processes=None, manifests_root: Optional[Path] = None) -> dict[str, int]:
-    """Map every Ollama model tag currently served by a llama-server runner to that runner's PID.
+def runner_pid_map(*, list_processes=None,
+                   manifests_root: Optional[Path] = None) -> dict[str, tuple[int, ...]]:
+    """Map every Ollama model tag currently served by a llama-server runner to its runners' PIDs.
     ONE process listing + ONE manifest walk. A digest shared by several tags maps ALL those tags
-    to the runner's PID (any alias the caller asks about matches). Of two digests whose tags
-    differ only in case, the first one listed wins. {} on any failure."""
+    to the runner (any alias the caller asks about matches). A tag has several PIDs, in listing
+    order, when nothing tells them apart: two servers running one model, or two models whose
+    names differ only in case. {} on any failure."""
     try:
         processes = (list_processes or _list_llama_server_processes)()
         if not processes:
             return {}
         digest_tags = _digest_to_tags(manifests_root or _default_manifests_root())
-        runners = {digest: proc["pid"] for proc in processes
-                   for digest in _extract_blob_digests(proc["cmdline"])}
-        pids: dict[str, int] = {}
-        for digest, pid in runners.items():
-            for tag in digest_tags.get(digest, ()):
-                pids.setdefault(tag, pid)
-        return pids
+        pids: dict[str, dict[int, None]] = {}    # a dict, as an ordered set
+        for proc in processes:
+            for digest in _extract_blob_digests(proc["cmdline"]):
+                for tag in digest_tags.get(digest, ()):
+                    pids.setdefault(tag, {})[proc["pid"]] = None
+        return {tag: tuple(found) for tag, found in pids.items()}
     except Exception:
         return {}

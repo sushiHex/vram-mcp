@@ -218,3 +218,17 @@ def test_observe_tags_failure_is_unknown_not_empty(response):
     reading = OllamaClient(session=FakeSession(get_response=response)).observe_tags()
     assert reading.known is False and reading.data is None
 
+
+@pytest.mark.parametrize("sizes", [(4, 9), (9, 4)])
+def test_observe_tags_keeps_the_larger_of_tags_that_differ_only_in_case(sizes):
+    session = FakeSession(get_response=FakeResponse(200, {"models": [
+        {"name": name, "size": size * 1024 * 1024} for name, size in zip(("Foo", "foo"), sizes)]}))
+    assert OllamaClient(session=session).observe_tags().data == {"foo:latest": 9}
+
+
+def test_observe_tags_rounds_sizes_up():
+    """Admission compares them with free VRAM, so a part of a megabyte counts."""
+    session = FakeSession(get_response=FakeResponse(200, {"models": [
+        {"name": "a", "size": 1024 * 1024 + 1}, {"name": "b", "size": 1}, {"name": "c", "size": 0},
+        {"name": "d", "size": True}, {"name": "e", "size": -5}, {"name": "f"}]}))
+    assert OllamaClient(session=session).observe_tags().data == {"a:latest": 2, "b:latest": 1}

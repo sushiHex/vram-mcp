@@ -10,7 +10,7 @@ import requests
 
 from ._util import bytes_to_mb, iso, utc_now
 from .observations import Observation
-from .models import canonical_model
+from .models import canonical_model, offload
 from .validation import is_count, is_nonblank
 
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
@@ -19,19 +19,6 @@ DEFAULT_RESIDENCY_TIMEOUT = 110
 _UNAVAILABLE = "Ollama unavailable or invalid response"
 _LOOPBACK = re.compile(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", re.IGNORECASE)
 _LOOPBACK_CONNECT_SECONDS = 0.5
-
-
-def _offload(row: Optional[dict]) -> dict:
-    """How much of a loaded model ``/api/ps`` places outside VRAM.
-
-    Both fields are ``None`` unless the row reports ``size`` and ``size_vram``
-    as byte counts with ``0 <= size_vram <= size`` and ``size > 0``: a loaded
-    model reporting no size proves nothing about where it lives.
-    """
-    size, vram = (row or {}).get("size"), (row or {}).get("size_vram")
-    if not all(map(is_count, (size, vram))) or vram > size or size == 0:
-        return {"offloaded_mb": None, "partial_fit": None}
-    return {"offloaded_mb": bytes_to_mb(size - vram), "partial_fit": vram < size}
 
 
 class OllamaClient:
@@ -117,12 +104,14 @@ class OllamaClient:
         for row in rows:
             if not isinstance(row, dict) or not is_nonblank(row.get("name")):
                 return self._observed("/api/tags", error="Invalid model entry")
-            size = bytes_to_mb(row.get("size"))
-            if size is not None and size > 0:
+            size = row.get("size")
+            if is_count(size) and size > 0:
                 try:
-                    sizes[canonical_model(row["name"])] = size
+                    name = canonical_model(row["name"])
                 except ValueError:
                     return self._observed("/api/tags", error="Invalid model name")
+                # Tags may differ only in case; admission must fit the larger.
+                sizes[name] = max(bytes_to_mb(size, round_up=True), sizes.get(name, 0))
         return self._observed("/api/tags", sizes)
 
     def observe_show(self, model: str) -> Observation[dict]:
@@ -202,7 +191,7 @@ class OllamaClient:
             row = next((r for r in reading.data or () if r["name"] == model), None)
             # Only the final reading may describe residency and the offload.
             seen = {"model": model, "resident": row is not None if reading.known else None,
-                    "observations": {"ollama": reading.metadata()}, **timing, **_offload(row)}
+                    "observations": {"ollama": reading.metadata()}, **timing, **offload(row)}
             if seen["resident"] == resident and (acknowledged or not resident):
                 return {"ok": True, "outcome": "succeeded", **seen,
                         "detail": "Residency verified after request"}

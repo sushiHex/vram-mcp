@@ -1,7 +1,10 @@
 """Tests for vram_mcp.nvml — pure, no real GPU/driver needed."""
 
 import sys
+import threading
 import time
+
+import pytest
 
 from vram_mcp import nvml as nvml_mod
 
@@ -232,3 +235,106 @@ def test_an_unreadable_bus_id_leaves_the_process_reading_intact():
     assert observation.known
     assert observation.device is None
     assert observation.data == [{"pid": 7, "size_mb": None, "kind": "compute"}]
+
+
+# ---- a driver that does not answer ------------------------------------------
+
+@pytest.fixture
+def stuck(monkeypatch):
+    """A driver whose first call does not return until the test ends."""
+    release = threading.Event()
+
+    class Stuck:
+        def nvmlInit(self):
+            release.wait(5)
+            raise OSError("released")
+
+    monkeypatch.setattr(nvml_mod, "NVML_TIMEOUT_SECONDS", 0.05)
+    yield Stuck()
+    release.set()
+
+
+def test_a_stalled_process_read_is_unavailable_and_blocks_only_its_own_kind(stuck):
+    for error in ("GPU reading did not finish within 0.05 s",
+                  "an earlier GPU reading has not returned"):
+        reading = nvml_mod.observe_processes(0, nvml=stuck)
+        assert not reading.known and reading.error == error
+        assert reading.coverage == {"compute_processes": False, "graphics_processes": False}
+    assert nvml_mod.bounded("busy", lambda: "answered", 5) == "answered"
+
+
+def test_a_stalled_busy_read_raises_instead_of_reading_as_unknown(stuck):
+    with pytest.raises(nvml_mod.Stalled):
+        nvml_mod.nvml_busy_map([5], nvml=stuck)
+
+
+@pytest.mark.parametrize("method", ["nvmlInit", "nvmlDeviceGetProcessUtilization"])
+def test_a_timeout_nvml_reports_itself_is_a_stall_too(monkeypatch, method):
+    class NVMLError_Timeout(Exception):
+        pass
+
+    def timed_out(*args):
+        raise NVMLError_Timeout()
+
+    fake = FakeNvml()
+    monkeypatch.setattr(fake, method, timed_out)
+    with pytest.raises(nvml_mod.Stalled, match="NVML reported a driver timeout"):
+        nvml_mod.nvml_busy_map([5], nvml=fake)
+
+
+def test_a_waiting_read_starts_only_after_the_one_before_it(monkeypatch):
+    """An eviction must not act on a sample taken before it asked."""
+    order, entered, release, answers = [], threading.Event(), threading.Event(), []
+
+    def first():
+        order.append("first")
+        entered.set()
+        release.wait(5)
+        return "old"
+
+    waiting, join = threading.Semaphore(0), threading.Thread.join
+
+    def joining(self, timeout=None):
+        waiting.release()
+        join(self, timeout)
+
+    monkeypatch.setattr(nvml_mod._Read, "join", joining)
+    early = threading.Thread(target=lambda: nvml_mod.bounded("busy", first, 5))
+    late = threading.Thread(target=lambda: answers.append(
+        nvml_mod.bounded("busy", lambda: order.append("second") or "new", 5)))
+    early.start()
+    assert entered.wait(2)
+    late.start()
+    assert waiting.acquire(timeout=5) and waiting.acquire(timeout=5)    # both callers wait
+    release.set()
+    early.join(5)
+    late.join(5)
+    assert order == ["first", "second"] and answers == ["new"]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("can't start new thread"), MemoryError()])
+def test_a_worker_that_cannot_start_is_a_stall_and_blocks_no_later_read(monkeypatch, failure):
+    """The driver was never asked, so nothing says a runner is idle."""
+    def no_thread(self):
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nvml_mod._Read, "start", no_thread)
+        with pytest.raises(nvml_mod.Stalled, match="no thread could be started"):
+            nvml_mod.nvml_busy_map([5], nvml=FakeNvml())
+        assert nvml_mod.observe_processes(nvml=FakeNvml()).error == (
+            "no thread could be started for a GPU reading")
+    assert nvml_mod.nvml_busy_map([5], nvml=FakeNvml()) == {5: None}
+    assert nvml_mod.observe_processes(nvml=FakeNvml()).known
+
+
+def test_nvml_errors_are_named_never_quoted():
+    """A dependency's message can carry a path (#50)."""
+    class Leaky(FakeNvml):
+        def nvmlInit(self):
+            raise OSError(r"C:\Users\someone\secret\nvml.dll: cannot load")
+
+    assert nvml_mod.observe_processes(nvml=Leaky()).error == "NVML: OSError"
+    both = nvml_mod.observe_processes(nvml=FakeNvml(fail_compute=True, fail_graphics=True))
+    assert both.error == ("NVML process queries failed "
+                          "(compute: FakeNVMLError; graphics: FakeNVMLError)")

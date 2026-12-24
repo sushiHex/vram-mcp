@@ -1,8 +1,35 @@
-"""Canonical names for Ollama models used as coordination keys."""
+"""What Ollama's names and sizes mean: model names as coordination keys, runner
+process names, and how much of a loaded model is outside VRAM."""
 
 from __future__ import annotations
 
-from .validation import nonblank_text
+from typing import Optional
+
+from ._util import bytes_to_mb
+from .validation import is_count, nonblank_text
+
+# Ollama's llama.cpp runners (current, older), without Windows' ".exe".
+RUNNER_NAMES = frozenset({"llama-server", "ollama_llama_server"})
+
+
+def is_runner(process_name) -> bool:
+    """Is this the process name of a llama.cpp runner?"""
+    return (isinstance(process_name, str)
+            and process_name.lower().removesuffix(".exe") in RUNNER_NAMES)
+
+
+def offload(row: Optional[dict]) -> dict:
+    """How much of a loaded model ``/api/ps`` places outside VRAM.
+
+    Both fields are ``None`` unless the row reports ``size`` and ``size_vram``
+    as byte counts with ``0 <= size_vram <= size`` and ``size > 0``: a loaded
+    model reporting no size proves nothing about where it lives. Ollama reports
+    the two as equal for a model wholly on the GPU, so any difference counts.
+    """
+    size, vram = (row or {}).get("size"), (row or {}).get("size_vram")
+    if not all(map(is_count, (size, vram))) or vram > size or size == 0:
+        return {"offloaded_mb": None, "partial_fit": None}
+    return {"offloaded_mb": bytes_to_mb(size - vram), "partial_fit": vram < size}
 
 
 def canonical_model(model: str) -> str:

@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from vram_mcp import gpu
+from vram_mcp import gpu, nvml
 
 
 FAKE_CSV = (
@@ -94,11 +94,6 @@ def test_observe_gpu_reports_missing_selected_index():
 
 def _no_nvml(index, nvml=None):
     raise OSError(r"C:\Users\someone\secret\nvml.dll: cannot load")
-
-
-@pytest.fixture(autouse=True)
-def _no_read_in_flight(monkeypatch):
-    monkeypatch.setattr(gpu, "_current", None)
 
 
 class _FakeNvml:
@@ -226,7 +221,7 @@ def _stuck_reader(monkeypatch):
 
     def stuck(index, nvml=None):
         calls.append(index)
-        release.wait(5)
+        release.wait(30)
         return {"index": index}
 
     monkeypatch.setattr(gpu, "_nvml_row", stuck)
@@ -235,20 +230,27 @@ def _stuck_reader(monkeypatch):
     return release, calls
 
 
+def _finish(read):
+    """Wait for an abandoned read to end, and return what it found."""
+    read.join(5)
+    assert not read.is_alive()
+    return read.result
+
+
 def test_a_stalled_nvml_read_times_out_and_later_reads_fail_fast(monkeypatch):
     release, calls = _stuck_reader(monkeypatch)
     first = gpu.observe_gpu(0, timeout=0.05)
     assert first.data is None and first.error == "GPU reading did not finish within 0.05 s"
     second = gpu.observe_gpu(0, timeout=0.05)
     assert second.error == "an earlier GPU reading has not returned"
-    assert calls == [0]  # no second thread was stranded
 
     release.set()
-    assert gpu._current.done.wait(1)
+    _finish(nvml._reads["gpu"])
+    assert calls == [0]  # no second thread was stranded
     assert gpu.observe_gpu(0, timeout=1).known
 
 
-def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
+def test_concurrent_reads_strand_one_worker_when_the_driver_stalls(monkeypatch):
     release, calls = _stuck_reader(monkeypatch)
     results = []
     callers = [threading.Thread(target=lambda: results.append(gpu.observe_gpu(0, timeout=0.2)))
@@ -256,43 +258,49 @@ def test_concurrent_reads_share_one_worker_even_when_it_stalls(monkeypatch):
     for caller in callers:
         caller.start()
     for caller in callers:
-        caller.join(2)
-    assert calls == [0]
+        caller.join(5)
     assert len(results) == 4 and all(r.data is None for r in results)
-    assert gpu.observe_gpu(0, timeout=0.05).error == "an earlier GPU reading has not returned"
-    assert calls == [0]
     release.set()
+    _finish(nvml._reads["gpu"])
+    assert calls == [0]
 
 
 def test_nvidia_smi_gets_only_what_remains_of_the_deadline(monkeypatch):
+    release = threading.Event()
 
     class Slow(_FakeNvml):
         def nvmlInit(self):
-            time.sleep(0.15)
+            release.wait(5)
             raise OSError("gone")
 
     monkeypatch.setattr(gpu, "_run", _raise(AssertionError))
     late = gpu.observe_gpu(0, nvml=Slow(), timeout=0.1)
+    release.set()
     assert late.error == "GPU reading did not finish within 0.1 s"
-    assert gpu._current.done.wait(1)
-    assert gpu._current.observation.error == "NVML: OSError; no time left for nvidia-smi"
+    assert _finish(nvml._reads["gpu"]).error == "NVML: OSError; no time left for nvidia-smi"
 
 
-def test_callers_sharing_a_reading_get_their_own_rows():
-    fake = _FakeNvml()
-    first = gpu.observe_gpu(0, nvml=fake)
-    first.data[0]["free_mb"] = 0
-    assert gpu._current.observation.data[0]["free_mb"] == 14459
-
-
-def test_a_joining_caller_waits_only_until_the_shared_deadline(monkeypatch):
-
-    release, _ = _stuck_reader(monkeypatch)
+def test_a_waiting_caller_gives_up_when_the_read_ahead_of_it_is_overdue(monkeypatch):
+    release, calls = _stuck_reader(monkeypatch)
     first = threading.Thread(target=lambda: gpu.observe_gpu(0, timeout=0.3))
     first.start()
-    time.sleep(0.2)
+    for _ in range(5000):
+        if "gpu" in nvml._reads:
+            break
+        time.sleep(0.001)
     started = time.monotonic()
-    joined = gpu.observe_gpu(0, timeout=5)
-    assert joined.data is None and time.monotonic() - started < 0.5
-    first.join(2)
+    waited = gpu.observe_gpu(0, timeout=60)
+    assert waited.error == "an earlier GPU reading has not returned"
+    assert time.monotonic() - started < 20      # its own deadline is a minute off
+    first.join(5)
     release.set()
+    _finish(nvml._reads["gpu"])
+    assert calls == [0]
+
+
+def test_a_defect_in_collection_is_reported_without_its_message(monkeypatch):
+    def broken(index, library, deadline):
+        raise RuntimeError("C:/private/path")
+
+    monkeypatch.setattr(gpu, "_collect", broken)
+    assert gpu.observe_gpu(0).error == "GPU reading failed: RuntimeError"

@@ -169,8 +169,39 @@ def test_loaded_models_detects_cpu_offload():
 
 # ---- Snapshot ------------------------------------------------------------------
 
-def _snap(all_claims=None, pid_map=None, busy_map=None):
-    return core.Snapshot(all_claims or [], pid_map or {}, busy_map or {})
+def _snap(all_claims=None, pid_map=None, busy_map=None, **fields):
+    """``pid_map`` may give one runner's PID bare, as most models have one."""
+    pids = {name: (pid,) if isinstance(pid, int) else pid
+            for name, pid in (pid_map or {}).items()}
+    return core.Snapshot(all_claims or [], pids, busy_map or {}, **fields)
+
+
+@pytest.mark.parametrize("readings, busy", [
+    ((False, True), True), ((None, True), True), ((False, None), None),
+    ((False, False), False), ((), None)])
+def test_a_model_is_busy_if_any_runner_that_may_serve_it_is(readings, busy):
+    """Two servers running one model: which of them is ours cannot be told."""
+    snap = _snap(pid_map={"m": tuple(range(len(readings)))}, busy_map=dict(enumerate(readings)))
+    assert snap.busy_for("m") is busy
+    assert core.is_protected("m", snap)[0] is (busy is True)
+
+
+def test_a_claim_on_any_tag_protects_the_runner_its_aliases_share():
+    """Ollama evicts by the model file, so unloading one tag unloads them all."""
+    held = {"kind": "model", "model": "Copy", "owner": "x"}
+    snap = _snap([held], {"m:latest": 5, "copy:latest": 5, "other:latest": 6})
+    assert core.is_protected("m:latest", snap)[0] is True
+    assert snap.claims_for("m:latest") == snap.claims_for("copy:latest") == [held]
+    assert core.is_protected("other:latest", snap)[0] is False
+    assert core.is_protected("m:latest", _snap([held]))[0] is False    # no runner matched
+
+
+def test_a_driver_that_did_not_answer_protects_only_models_with_a_runner():
+    snap = _snap(pid_map={"m": 5}, busy_error="the driver stalled")
+    protected, detail = core.is_protected("m", snap)
+    assert protected and detail["busy"] is None
+    assert detail["detail"] == "Cannot tell whether the model is busy: the driver stalled"
+    assert core.is_protected("other", snap)[0] is False
 
 
 # ---- attach_coordination ---------------------------------------------------------
@@ -373,7 +404,7 @@ def test_pressure_large_non_local_with_free_vram_unreadable_is_unknown_not_thras
 
 def test_runner_offloads_maps_pid_to_deliberate_offload():
     loaded = [_offloaded_model(), {"name": "small", "total_size_mb": 4096,
-                                   "size_vram_mb": 4096}]
+                                   "size_vram_mb": 4096, "offloaded_to_cpu": False}]
     snap = _snap(pid_map={"qwen3:32b": RUNNER_PID, "small": 777})
     assert core.runner_offloads(loaded, snap) == {RUNNER_PID: QWEN_OFFLOAD_MB,
                                                   777: 0}
@@ -382,6 +413,25 @@ def test_runner_offloads_maps_pid_to_deliberate_offload():
 def test_runner_offloads_skips_uncorrelated_models():
     """A model whose runner PID could not be resolved entitles nobody."""
     assert core.runner_offloads([_offloaded_model()], _snap(pid_map={})) == {}
+
+
+@pytest.mark.parametrize("sizes", [
+    {"size": gb_bytes(6)}, {"size_vram": gb_bytes(6)}, {"size": gb_bytes(6), "size_vram": -_MB},
+    {"size": gb_bytes(6), "size_vram": gb_bytes(7)}])
+def test_a_model_with_missing_or_impossible_sizes_explains_no_offload(sizes):
+    """A missing ``size_vram`` used to count the whole model as explained."""
+    loaded = core._loaded_models([{"name": "m", **sizes}])
+    assert core.runner_offloads(loaded, _snap(pid_map={"m": 5})) == {5: 0}
+
+
+@pytest.mark.parametrize("size, vram, offloaded", [
+    (8 * _MB, 8 * _MB, False), (8 * _MB + 1, 8 * _MB, True),
+    (8 * _MB, None, None), (0, 0, None), (_MB, 2 * _MB, None)])
+def test_offloaded_to_cpu_follows_the_rule_warm_reports(size, vram, offloaded):
+    """``partial_fit`` and ``offloaded_to_cpu`` describe one model alike."""
+    status = core.combined_status(
+        gpu_fn_const(8000), FakeOllama([{"name": "m", "size": size, "size_vram": vram}]))
+    assert status["loaded"][0]["offloaded_to_cpu"] is offloaded
 
 
 def test_combined_status_live_offload_shape_is_degraded_not_thrashing():
@@ -506,6 +556,65 @@ def test_missing_paging_coverage_does_not_suppress_degraded():
     )
     assert status["pressure"]["state"] == "degraded"
     assert status["pressure"]["offloaded_models"] == ["m1"]
+
+
+def _placed(pid_map, *, vram=16, procs=None, snapshot_fn=None):
+    """The verdict on one 20 GB model, on a GPU with nothing else wrong."""
+    return core.combined_status(
+        gpu_fn(GPUS_OK),
+        FakeOllama([{"name": "m", "size": gb_bytes(20),
+                     "size_vram": None if vram is None else gb_bytes(vram)}]),
+        snapshot_fn=snapshot_fn or (lambda correlate: _snap(pid_map=pid_map)),
+        procinfo_fn=procs or procs_fn([{"pid": 5}]), paging_fn=paging_fn(),
+    )["pressure"]
+
+
+def _unreadable_ledger(correlate):
+    raise ValueError("claim ledger is corrupt")
+
+
+@pytest.mark.parametrize("case", [
+    {"pid_map": {}},                                                    # runner not matched
+    {"pid_map": {}, "snapshot_fn": _unreadable_ledger},
+    {"pid_map": {"m": 5}, "procs": lambda: Observation.unavailable("procs", "unreadable")},
+    {"pid_map": {"m": 9}, "procs": lambda: Observation(                 # half a process table
+        [{"pid": 5}], "procs", scope=gpu_scope(0),
+        coverage={"compute_processes": False, "graphics_processes": True})},
+    {"pid_map": {"m": 9}, "procs": lambda: Observation(                 # or one that does not say
+        [{"pid": 5}], "procs", scope=gpu_scope(0))},
+    {"pid_map": {"m": (5, 9)}}, {"pid_map": {"m": (9, 5)}},             # one of two is here
+    {"pid_map": {"m": 5}, "vram": None},                                # here, sizes unreported
+])
+def test_ok_is_not_earned_with_a_model_that_may_be_offloaded_from_this_gpu(case):
+    verdict = _placed(**case)
+    assert verdict["state"] == "unknown"
+    assert verdict["detail"] == (
+        "Cannot tell whether part of these models was moved off this GPU: m.")
+
+
+@pytest.mark.parametrize("case", [
+    {"pid_map": {"m": 9}},                   # its runner is on another GPU
+    {"pid_map": {}, "vram": 20},             # wholly in VRAM, wherever it is
+])
+def test_ok_survives_a_model_that_is_elsewhere_or_whole(case):
+    assert _placed(**case)["state"] == "ok"
+
+
+@pytest.mark.parametrize("pids", [(5, 6), (6, 5)])
+def test_runners_that_are_all_on_this_gpu_place_their_model_here(pids):
+    assert _placed({"m": pids}, procs=procs_fn([{"pid": 5}, {"pid": 6}]))["state"] == "degraded"
+
+
+def test_a_stalled_driver_leaves_the_claims_readable():
+    status = core.combined_status(
+        gpu_fn_const(8000), FakeOllama([{"name": "m", "size_vram": gb_bytes(4)}]),
+        snapshot_fn=lambda correlate: _snap([{"model": "m", "owner": "x"}], {"m": 5},
+                                            busy_error="the driver stalled"))
+    assert status["loaded"][0]["claims"] == [{"model": "m", "owner": "x"}]
+    assert status["loaded"][0]["busy"] is None
+    coordination = status["observations"]["coordination"]
+    assert coordination["status"] == "available"
+    assert coordination["gaps"] == {"busy": "the driver stalled"}
 
 
 def test_ok_survives_when_every_requirement_is_covered():
@@ -910,6 +1019,36 @@ def test_ensure_free_cannot_reach_target():
     assert result["free_mb"] == 3000
 
 
+def test_ensure_free_evicts_nothing_for_a_target_beyond_the_gpu():
+    """It used to evict every unprotected model first, and only then fail."""
+    ollama = FakeOllama([{"name": "a", "size_vram": gb_bytes(4)}])
+    result = core.ensure_free(24, gpu_fn_const(1000), ollama, evict_fn=ollama.evict)   # of 24000 MB
+    assert (result["ok"], result["outcome"], result["reason"]) == (
+        False, "refused", "exceeds_capacity")
+    assert result["free_mb"] == 1000 and result["unloaded"] == [] and ollama.unloaded == []
+    assert result["detail"] == (
+        "The target, 24576 MB, exceeds the GPU's 24000 MB; no models evicted")
+
+
+def test_ensure_free_stops_once_memory_is_freed_by_someone_else():
+    """A refusal used to go straight on to the next model, on an old reading."""
+    ollama = FakeOllama([{"name": "a", "size_vram": gb_bytes(9)},
+                         {"name": "b", "size_vram": gb_bytes(4)}])
+    free = iter([1000, 9000])
+    result = core.ensure_free(
+        8, lambda: gpu_fn([{"free_mb": next(free), "total_mb": 24000}])(), ollama,
+        evict_fn=lambda name: {"ok": False, "outcome": "refused", "model": name})
+    assert result["ok"] and result["unloaded"] == []
+    assert [d["name"] for d in result["declined"]] == ["a"]
+
+
+def test_ensure_free_rounds_its_target_up():
+    """1000.4 MB is not free when 1000 MB is."""
+    ollama = FakeOllama([])
+    result = core.ensure_free(1000.4 / 1024, gpu_fn_const(1000), ollama, evict_fn=ollama.evict)
+    assert result["ok"] is False and result["target_mb"] == 1001
+
+
 def test_ensure_free_unknown_vram_is_not_ok():
     ollama = FakeOllama([
         {"name": "a", "size_vram": gb_bytes(2), "expires_at": None},
@@ -976,6 +1115,11 @@ def test_reserved_mb_skips_malformed():
             "not-a-dict",
             {"kind": "reservation", "gb": 1.0}]
     assert core.reserved_mb(recs) == 1024
+
+
+def test_the_smallest_reservation_still_takes_headroom():
+    """Rounded to 0 MB, it read as nothing reserved."""
+    assert core.reserved_mb([{"kind": "reservation", "gb": 0.0001}]) == 1
 
 
 def test_reserved_mb_empty():
@@ -1159,6 +1303,12 @@ def test_kv_cache_mb_reports_missing_metadata_instead_of_guessing(info):
     assert gap
 
 
+def test_kv_cache_mb_refuses_a_size_no_model_can_have():
+    """Formatting one failed only after the load was sent, which then read as refused."""
+    mb, gap = core.kv_cache_mb({**_LLAMA_INFO, "llama.attention.key_length": 10 ** 4299}, 65536)
+    assert mb is None and gap == "llama metadata describes an impossibly large cache"
+
+
 def test_a_reservation_naming_no_model_protects_none():
     snap = core.Snapshot(
         all_claims=[{"kind": "reservation", "model": None, "gb": 8.0}],
@@ -1183,7 +1333,7 @@ def test_ensure_free_records_a_refused_eviction_as_declined_and_moves_on():
             return {"model": name, "ok": False, "outcome": "refused", "reason": "model_claimed"}
         return ollama.evict(name)
 
-    result = core.ensure_free(6, gpu_fn_sequence([1000, 7000]), ollama,
+    result = core.ensure_free(6, gpu_fn_sequence([1000, 1000, 7000]), ollama,
                               sleep=lambda *_: None, evict_fn=evict)
     assert ollama.unloaded == ["free-game"]  # "protected" refused despite being largest
     assert result["ok"] is True
@@ -1230,10 +1380,12 @@ def test_advise_recommends_max_loaded_when_many_and_low_free():
     assert "OLLAMA_MAX_LOADED_MODELS=1" in joined
 
 
-def test_advise_recommends_keep_alive_when_pinned_forever():
+@pytest.mark.parametrize("expires_at", [
+    "2319-04-04T09:12:45.1234567-07:00",     # keep_alive=-1: 292 years ahead
+    "0001-01-01T00:00:00Z"])
+def test_advise_recommends_keep_alive_when_pinned_forever(expires_at):
     models = [
-        {"name": "pinned", "size_vram": gb_bytes(4),
-         "expires_at": "0001-01-01T00:00:00Z"},
+        {"name": "pinned", "size_vram": gb_bytes(4), "expires_at": expires_at},
     ]
     result = core.advise(gpu_fn_const(20000), FakeOllama(models))
     joined = " ".join(result["suggestions"])

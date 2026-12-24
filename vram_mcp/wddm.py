@@ -315,10 +315,14 @@ class NonLocalMemory:
         """Read the adapter at ``bus_id``: NVML's PCI address for the GPU, from
         the same reading as its processes, so both describe one device."""
         scope = gpu_scope(self.index)
-        try:
+
+        def read() -> NonLocal:
             luid = _luid_at(bus_id, self._adapters_fn)
-            usage = non_local(self._counters.read(), luid)
-        except (LookupError, OSError, ValueError) as exc:
+            return non_local(self._counters.read(), luid)
+
+        try:
+            usage = _nvml.bounded("non-local", read)
+        except (LookupError, OSError, ValueError) as exc:   # a stall is an OSError
             return Observation.unavailable(self.source, str(exc), scope=scope)
         return Observation(usage, self.source, scope=scope)
 

@@ -30,7 +30,8 @@ def procs_fn(rows, total_mb=None):
     if total_mb is None:
         total_mb = sum(p.get("non_local_mb") or 0 for p in rows)
     return lambda: Observation(list(rows), "procs", scope=gpu_scope(0),
-                               coverage={"non_local_memory": True},
+                               coverage={"compute_processes": True, "graphics_processes": True,
+                                         "non_local_memory": True},
                                totals={"non_local_mb": total_mb})
 
 

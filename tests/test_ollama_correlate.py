@@ -161,8 +161,8 @@ def test_runner_pid_map_end_to_end_shared_digest(tmp_path):
     assert oc.runner_pid_map(
         list_processes=fake_list_processes, manifests_root=manifests
     ) == {
-        "hermes-4.3-36b-q4km-32k:latest": 43176,
-        "hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m": 43176,
+        "hermes-4.3-36b-q4km-32k:latest": (43176,),
+        "hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m": (43176,),
     }
 
 
@@ -180,11 +180,11 @@ def test_runner_pid_map_multiple_runners(tmp_path):
 
     assert oc.runner_pid_map(
         list_processes=fake_list_processes, manifests_root=manifests
-    ) == {"qwen3:8b": 111, "gemma3:27b": 222}
+    ) == {"qwen3:8b": (111,), "gemma3:27b": (222,)}
 
 
 @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
-def test_runner_pid_map_keeps_the_first_runner_of_a_shared_name(monkeypatch, tmp_path, order):
+def test_runner_pid_map_lists_every_runner_of_a_shared_name(monkeypatch, tmp_path, order):
     """Two manifests whose names differ only in case have one canonical name."""
     pids = {"a": 1, "b": 2}
     monkeypatch.setattr(oc, "_digest_to_tags", lambda root: {
@@ -192,7 +192,18 @@ def test_runner_pid_map_keeps_the_first_runner_of_a_shared_name(monkeypatch, tmp
     runners = [{"pid": pids[letter], "cmdline": f"llama-server --model /b/sha256-{letter * 64}"}
                for letter in order]
     assert oc.runner_pid_map(list_processes=lambda: runners, manifests_root=tmp_path) == {
-        "foo:latest": pids[order[0]]}
+        "foo:latest": tuple(pids[letter] for letter in order)}
+
+
+def test_runner_pid_map_lists_two_servers_running_one_model(tmp_path):
+    """Nothing tells which of them the configured Ollama started."""
+    manifests = tmp_path / "manifests"
+    _write_manifest(manifests, "registry.ollama.ai", "library", "qwen3", "8b", _REAL_DIGEST)
+    cmdline = f"llama-server --model /b/sha256-{_REAL_DIGEST}"
+    assert oc.runner_pid_map(
+        list_processes=lambda: [{"pid": 9, "cmdline": cmdline}, {"pid": 4, "cmdline": cmdline}],
+        manifests_root=manifests,
+    ) == {"qwen3:8b": (9, 4)}
 
 
 def test_runner_pid_map_mmproj_digest_ignored(tmp_path):
@@ -208,7 +219,7 @@ def test_runner_pid_map_mmproj_digest_ignored(tmp_path):
 
     assert oc.runner_pid_map(
         list_processes=fake_list_processes, manifests_root=manifests
-    ) == {"gemma3:27b": 7}
+    ) == {"gemma3:27b": (7,)}
 
 
 def test_runner_pid_map_no_processes_returns_empty(tmp_path):
@@ -246,7 +257,7 @@ def test_runner_pid_map_survives_a_spaced_quoted_model_path(tmp_path):
 
     assert oc.runner_pid_map(
         list_processes=fake_list_processes, manifests_root=manifests
-    ) == {"qwen3:8b": 314}
+    ) == {"qwen3:8b": (314,)}
 
 
 def test_runner_pid_map_ignores_a_runner_whose_digest_matches_no_tag(tmp_path):
@@ -299,3 +310,19 @@ def test_list_llama_server_processes_dispatches_windows_without_timeout(monkeypa
     monkeypatch.setattr(oc, "_list_llama_server_processes_windows",
                         lambda: [{"pid": 1, "cmdline": "x"}])
     assert oc._list_llama_server_processes() == [{"pid": 1, "cmdline": "x"}]
+
+
+@pytest.mark.parametrize("name", ["ollama_llama_server.exe", "Llama-Server.EXE"])
+def test_the_windows_lister_knows_every_runner_name(monkeypatch, name):
+    """An older Ollama's runner lost its busy protection when only one was known."""
+    _fake_winproc(monkeypatch, {5: name, 6: "ollama.exe"}, {5: "runner args", 6: "serve"})
+    assert oc._list_llama_server_processes_windows() == [{"pid": 5, "cmdline": "runner args"}]
+
+
+def test_the_posix_lister_knows_every_runner_name(monkeypatch):
+    monkeypatch.setattr(oc, "run_capture", lambda cmd, timeout: (
+        "  PID COMMAND\n"
+        "    5 /tmp/ollama/runners/cuda/ollama_llama_server --model /b/x\n"
+        "    6 /usr/lib/ollama/llama-server --model /b/y\n"
+        "    7 /usr/bin/ollama serve\n"))
+    assert [p["pid"] for p in oc._list_llama_server_processes_posix()] == [5, 6]

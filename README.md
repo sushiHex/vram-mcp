@@ -177,8 +177,8 @@ residency. Use `unload()` rather than a zero `keep_alive`.
 on `unload`, `ensure_free`, or `warm` overrides claims, busy protection, or
 reservation admission; use it only after resolving competing work. It does not
 bypass an unreadable coordination ledger or another pending mutation.
-`busy=null` means unknown and does not block eviction on its own. See
-[coordination details](docs/coordination.md).
+`busy=null` means unknown and does not block eviction on its own, unless the GPU
+driver did not answer at all. See [coordination details](docs/coordination.md).
 
 ## Understand the readings
 

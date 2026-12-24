@@ -8,15 +8,16 @@ plain fakes in tests. No ``mcp`` import.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from ._util import bytes_to_mb
+from ._util import bytes_to_mb, utc_now
 from .claims import LEDGER_ERRORS
-from .models import canonical_model
+from .models import canonical_model, is_runner, offload
 from .observations import Observation
-from .validation import is_count, is_finite_number, positive_gb
+from .validation import is_count, positive_gb
 
 _MB_PER_GB = 1024
 
@@ -34,14 +35,12 @@ def _loaded_models(rows) -> list[dict]:
     """Normalize model rows; absent memory readings remain unknown."""
     loaded = []
     for m in rows:
-        size_mb = bytes_to_mb(m.get("size"))
-        vram_mb = bytes_to_mb(m.get("size_vram"))
         loaded.append(
             {
                 "name": m.get("name"),
-                "size_vram_mb": vram_mb,
-                "total_size_mb": size_mb,
-                "offloaded_to_cpu": (vram_mb < size_mb if vram_mb is not None and size_mb is not None else None),
+                "size_vram_mb": bytes_to_mb(m.get("size_vram")),
+                "total_size_mb": bytes_to_mb(m.get("size")),
+                "offloaded_to_cpu": offload(m)["partial_fit"],
                 "expires_at": m.get("expires_at"),
                 # The context the runner was loaded with; warm compares it
                 # with a requested num_ctx. Only a positive int counts: True
@@ -61,17 +60,28 @@ class Snapshot:
     keyed by canonical name, which is how ``observe_loaded`` reports a model.
     """
     all_claims: list[dict]   # every active claim record
-    pid_map: dict            # Ollama tag -> runner PID; aliases share one PID
+    pid_map: dict            # Ollama tag -> its runners' PIDs; aliases share them
     busy_map: dict           # runner PID -> True | False | None
+    busy_error: Optional[str] = None    # why the driver gave no busy_map
 
     def claims_for(self, model: str) -> list[dict]:
+        """Claims on the model, under any tag its runners serve: Ollama evicts a
+        runner whichever of its tags an unload names."""
+        pids = set(self.pid_map.get(model, ()))
+        names = {canonical_model(model),
+                 *(tag for tag, others in self.pid_map.items() if not pids.isdisjoint(others))}
         # Canonical on both sides: a hand-edited reservation may name a model too.
-        wanted = canonical_model(model)
         return [c for c in self.all_claims
-                if c.get("model") and canonical_model(c["model"]) == wanted]
+                if c.get("model") and canonical_model(c["model"]) in names]
 
-    def busy_for(self, model: str):
-        return self.busy_map.get(self.pid_map.get(model))
+    def pid_for(self, model: str) -> Optional[int]:
+        """The runner the model's memory is accounted to: the first listed."""
+        return next(iter(self.pid_map.get(model, ())), None)
+
+    def busy_for(self, model: str) -> Optional[bool]:
+        """Busy if any runner that may serve the model is; idle only if all are."""
+        readings = {self.busy_map.get(pid) for pid in self.pid_map.get(model, ())}
+        return True if True in readings else False if readings == {False} else None
 
 
 def attach_coordination(loaded: list[dict], snap: Snapshot) -> list[dict]:
@@ -80,17 +90,11 @@ def attach_coordination(loaded: list[dict], snap: Snapshot) -> list[dict]:
             for m in loaded]
 
 
-# Process names of llama.cpp runners, as Ollama ships them (current, older).
-_RUNTIME_NAMES = frozenset({"llama-server", "ollama_llama_server"})
-
-
 def unmonitored_runtimes(others: list[dict]) -> list[dict]:
     """Model runners holding the GPU that serve no model the configured Ollama
     reports: another Ollama's, a bare llama-server, or one whose correlation
     failed. Their VRAM is in use but no ``loaded`` entry explains it."""
-    return [{"pid": p["pid"], "name": p["name"]} for p in others
-            if isinstance(p.get("name"), str)
-            and p["name"].lower().removesuffix(".exe") in _RUNTIME_NAMES]
+    return [{"pid": p["pid"], "name": p["name"]} for p in others if is_runner(p.get("name"))]
 
 
 def runner_offloads(loaded: list[dict], snap: Snapshot) -> dict[int, int]:
@@ -102,18 +106,20 @@ def runner_offloads(loaded: list[dict], snap: Snapshot) -> dict[int, int]:
     that memory against.
 
     A model whose runner PID could not be correlated entitles nobody: attributing
-    its offload to an unknown PID would excuse some other process's spill.
+    its offload to an unknown PID would excuse some other process's spill. Nor
+    does one whose sizes are missing or contradictory: ``offloaded_to_cpu`` is
+    ``None`` then, as how much Ollama placed is unknown.
     ``max`` rather than a sum where two tags resolve to one PID — they are
     aliases of ONE physical model (``ollama cp``, hf.co variants), so their
     offloads are the same memory counted twice, and summing would excuse double.
     """
     out: dict[int, int] = {}
     for m in loaded:
-        pid = snap.pid_map.get(m["name"])
+        pid = snap.pid_for(m["name"])
         if pid is None:
             continue
-        offload = (m.get("total_size_mb") or 0) - (m.get("size_vram_mb") or 0)
-        out[pid] = max(out.get(pid, 0), max(0, offload))
+        placed = m["total_size_mb"] - m["size_vram_mb"] if m["offloaded_to_cpu"] else 0
+        out[pid] = max(out.get(pid, 0), placed)
     return out
 
 
@@ -215,7 +221,9 @@ def combined_status(
         coordination_source = "claims+nvml" if loaded else "claims"
         try:
             snap = snapshot_fn(correlate=bool(loaded))
-            observations["coordination"] = Observation(True, coordination_source).metadata()
+            observations["coordination"] = Observation(
+                True, coordination_source,
+                gaps={"busy": snap.busy_error} if snap.busy_error else None).metadata()
         except LEDGER_ERRORS as exc:
             observations["coordination"] = Observation.unavailable(
                 coordination_source, str(exc)).metadata()
@@ -239,17 +247,27 @@ def combined_status(
     # and can itself be paged. `other_processes` leaves runners out, since they
     # are already reported as model entries.
     table = process_reading.data if process_reading.known else []
-    pressure_models = loaded
+    pressure_models, unplaced = loaded, []
     if procinfo_fn is not None:
         observations["processes"] = process_reading.metadata()
         others = ([p for p in table if p["pid"] not in offloads]
                   if process_reading.known else None)
         result["other_processes"] = others
         result["unmonitored_runtimes"] = None if others is None else unmonitored_runtimes(others)
-        # Only a runner on the selected GPU says anything about its pressure.
+        # Only a runner on the selected GPU says anything about its pressure. One
+        # is elsewhere only if the whole table was read and does not list it. Of
+        # several that may serve a model, all must agree.
         on_gpu = {p["pid"] for p in table}
-        pressure_models = [m for m in loaded
-                           if snap is not None and snap.pid_map.get(m["name"]) in on_gpu]
+        complete = process_reading.known and all(
+            (process_reading.coverage or {}).get(f"{kind}_processes")
+            for kind in ("compute", "graphics"))
+        pressure_models = []
+        for m in loaded:
+            pids = set(snap.pid_map.get(m["name"], ())) if snap is not None else set()
+            if pids and pids <= on_gpu:
+                pressure_models.append(m)
+            elif not pids or pids & on_gpu or not complete:
+                unplaced.append(m)
 
     paging_reading = (paging_fn() if paging_fn is not None
                       else Observation.unavailable("paging", _NO_PAGING_READER))
@@ -272,11 +290,19 @@ def combined_status(
     # so it is earned only when what it depends on was read; the nearer reason is
     # named first. The other states rest on evidence they did observe, so missing
     # coverage never downgrades them. (Without capacity it is already `unknown`.)
-    if verdict["state"] == "ok" and not model_reading.known:
-        verdict.update(state="unknown", detail="Ollama residency is unavailable.")
-    elif verdict["state"] == "ok" and paging is None:
-        verdict.update(state="unknown", detail="Driver paging is unavailable, so it cannot be "
-                                               f"ruled out ({paging_reading.error}).")
+    if verdict["state"] == "ok":
+        # Partly on the CPU, or not saying: either may be this GPU running short.
+        unsettled = [m["name"] for m in pressure_models + unplaced
+                     if m["offloaded_to_cpu"] is not False]
+        if not model_reading.known:
+            verdict.update(state="unknown", detail="Ollama residency is unavailable.")
+        elif unsettled:
+            verdict.update(state="unknown", detail=(
+                "Cannot tell whether part of these models was moved off this GPU: "
+                f"{', '.join(map(str, unsettled))}."))
+        elif paging is None:
+            verdict.update(state="unknown", detail="Driver paging is unavailable, so it cannot be "
+                                                   f"ruled out ({paging_reading.error}).")
     return result
 
 
@@ -286,17 +312,23 @@ def is_protected(model_name: str, snap: Snapshot) -> tuple[bool, dict]:
     Protected if EITHER an active claim exists OR its best-effort ``busy``
     signal is ``True`` — not claim-status alone, so an uncooperative caller
     that never calls ``claim()`` still can't make a real in-flight
-    generation trivially interruptible. Returns ``(protected, detail)``,
-    ``detail`` = ``{"claims": [...], "busy": bool | None}``.
+    generation trivially interruptible. A driver that did not answer about its
+    runner protects it too. Returns ``(protected, detail)``, ``detail`` =
+    ``{"claims": [...], "busy": bool | None, "detail": str | None}``.
     """
     active_claims = snap.claims_for(model_name)
     busy = snap.busy_for(model_name)
-    protected = bool(active_claims) or busy is True
-    return protected, {"claims": active_claims, "busy": busy}
+    why = None
+    if active_claims or busy is True:
+        why = "Model is claimed or recently busy"
+    elif snap.busy_error is not None and snap.pid_for(model_name) is not None:
+        why = f"Cannot tell whether the model is busy: {snap.busy_error}"
+    return why is not None, {"claims": active_claims, "busy": busy, "detail": why}
 
 
 def reserved_mb(all_claims: list[dict]) -> int:
-    """Total VRAM (MB) spoken for by active reservations.
+    """Total VRAM (MB) spoken for by active reservations, rounded up: the
+    smallest one still takes headroom.
 
     ``all_claims`` is the ledger's already-expiry-filtered list, so every
     reservation here is live. Malformed records are skipped rather than
@@ -315,7 +347,7 @@ def reserved_mb(all_claims: list[dict]) -> int:
             total += positive_gb(record["gb"])
         except (KeyError, ValueError):
             continue
-    return int(round(total * _MB_PER_GB))
+    return math.ceil(total * _MB_PER_GB)
 
 
 def can_warm(*, free_mb, reserved_mb: int, model_size_mb,
@@ -371,6 +403,7 @@ def can_warm(*, free_mb, reserved_mb: int, model_size_mb,
 # quarter. The server's OLLAMA_KV_CACHE_TYPE is not visible to a client, so the
 # widest is assumed: an estimate may run high, never low, on cache type.
 KV_BYTES_PER_ELEMENT = 2
+_MAX_BYTES = (1 << 63) - 1      # what Ollama itself can express
 
 
 def _positive_int(value) -> Optional[int]:
@@ -426,6 +459,8 @@ def kv_cache_mb(model_info, num_ctx: int,
         key_dim = key_dim or embedding // head_count
         value_dim = value_dim or embedding // head_count
     total = num_ctx * parallel * layer_heads * (key_dim + value_dim) * KV_BYTES_PER_ELEMENT
+    if total > _MAX_BYTES:
+        return None, f"{arch} metadata describes an impossibly large cache"
     return bytes_to_mb(total, round_up=True), None
 
 
@@ -472,29 +507,30 @@ def ensure_free(
     ``evict_fn(name)`` makes and reports each eviction: it rechecks protection,
     transacts the decision and verifies the result through the shared operation
     protocol, outside the ledger lock. Stop on unknown capacity or an uncertain
-    mutation; a blind retry could interrupt another session's work.
+    mutation; a blind retry could interrupt another session's work. A target
+    beyond the GPU's own capacity is refused before anything is evicted.
     """
-    if not is_finite_number(target_gb) or target_gb <= 0:
-        raise ValueError("gb must be a positive finite number")
-    if not is_finite_number(target_gb * _MB_PER_GB):
-        raise ValueError("gb is too large to express as megabytes")
-    target_mb = max(1, int(round(target_gb * _MB_PER_GB)))
+    target_mb = math.ceil(positive_gb(target_gb) * _MB_PER_GB)
     observations = {}
 
-    def current_free() -> Optional[int]:
+    def selected_gpu() -> dict:
         reading = gpu_status_fn()
         observations["gpu"] = reading.metadata()
-        return reading.data[0].get("free_mb") if reading.known and reading.data else None
+        return reading.data[0] if reading.known and reading.data else {}
 
     def report(ok: bool, outcome: str, free_mb: Optional[int], **fields) -> dict:
         return {"ok": ok, "outcome": outcome, "already_free": False, "free_mb": free_mb,
                 "unloaded": [], "declined": [], "target_mb": target_mb,
                 "observations": observations, **fields}
 
-    free = current_free()
+    gpu = selected_gpu()
+    free, total = gpu.get("free_mb"), gpu.get("total_mb")
     if free is None:
         return report(False, "unknown", None,
                       detail="No GPU capacity reading; no models evicted")
+    if total is not None and target_mb > total:
+        return report(False, "refused", free, reason="exceeds_capacity", detail=(
+            f"The target, {target_mb} MB, exceeds the GPU's {total} MB; no models evicted"))
     if free >= target_mb:
         return report(True, "succeeded", free, already_free=True)
 
@@ -516,12 +552,11 @@ def ensure_free(
         attempts.append(attempt)
         if attempt["outcome"] == "refused":
             declined.append({"name": name, **attempt})
-            continue
-        if attempt["ok"]:
+        elif attempt["ok"]:
             unloaded.append(name)
             if settle:
                 sleep(settle)
-        free = current_free()
+        free = selected_gpu().get("free_mb")
         if free is None or attempt["outcome"] == "unknown" or free >= target_mb:
             break
 
@@ -531,20 +566,21 @@ def ensure_free(
     return report(ok, outcome, free, unloaded=unloaded, declined=declined, attempts=attempts)
 
 
+_PINNED_YEARS = 10
+
+
 def _expires_is_forever(expires_at) -> bool:
     """True if ``expires_at`` denotes an effectively-never expiry (pinned).
 
-    Ollama uses a far-future / zero-year timestamp for ``keep_alive=-1``.
+    Ollama stores ``keep_alive=-1`` as the longest duration Go can hold, so the
+    model expires about 292 years from now. Go's zero time, year 1, is a model
+    with no expiry set.
     """
-    if expires_at in (None, "", "forever"):
-        return False
-    text = str(expires_at)
-    # Ollama emits e.g. "0001-01-01T00:00:00Z" for a never-expiring model, and
-    # far-future years for very long keep-alives.
-    if text.startswith("0001-01-01"):
-        return True
-    year = text[:4]
-    return year.isdigit() and int(year) >= 9999
+    # Only the year is read: fromisoformat rejects Go's fractions of a second
+    # before Python 3.11.
+    year = str(expires_at)[:4]
+    return year.isdecimal() and (
+        int(year) == 1 or int(year) >= utc_now().year + _PINNED_YEARS)
 
 
 def advise(gpu_status_fn: GpuReader, ollama) -> dict:

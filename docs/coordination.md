@@ -126,14 +126,24 @@ release do not trigger an unload.
 ## Eviction and reservations
 
 `unload()` and `ensure_free()` protect models with an active claim or
-`busy=true`. Activity is a best-effort NVML reading from recent timestamped
-samples on the selected GPU; stale samples are ignored. `busy=null` supplies no
-protection by itself. Use claims even when activity readings are available.
+`busy=true`. Tags of one model share a runner, and unloading any of them unloads
+it, so while the runner is matched a claim on one tag protects them all.
+Activity is a best-effort NVML reading from recent timestamped samples on the
+selected GPU; stale samples are ignored. `busy=null` supplies no protection by
+itself. Use claims even when activity readings are available.
+
+A GPU driver that does not answer within 5 seconds is the exception. A model
+with a matched runner is then refused, because nothing says it is idle, and
+`force=True` overrides that. Later activity readings fail at once until the
+stuck one returns; if it never does, restart the server.
 
 `ensure_free(gb=8)` targets 8 × 1,024 MB on `VRAM_MCP_GPU_INDEX` only. It never
 borrows a second GPU's headroom. It unloads candidates by decreasing reported
 VRAM size, rechecks selected-device memory after each attempt, and reports
-skipped models in `declined`. Ollama's resident-model list is server-wide and
+skipped models in `declined`. A target larger than the GPU itself is refused
+with `reason="exceeds_capacity"` before anything is unloaded; a smaller target
+that turns out to be unreachable still unloads what it may, then reports
+`failed` or `refused`. Ollama's resident-model list is server-wide and
 does not identify placement, so a multi-GPU setup cannot prove every candidate
 belongs to the selected GPU. If capacity or Ollama residency is unavailable,
 `ensure_free` returns `outcome="unknown"` without evicting.

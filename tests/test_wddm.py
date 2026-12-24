@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import sys
+import threading
 
 import pytest
 
@@ -793,3 +794,13 @@ def test_a_reading_error_is_reported_ahead_of_staleness():
     clock.now += 60.0
 
     assert monitor.observe().error == "counters gone"
+
+
+def test_a_stalled_adapter_read_is_unavailable_not_a_hang(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(wddm._nvml, "NVML_TIMEOUT_SECONDS", 0.05)
+    reader = wddm.NonLocalMemory(0, adapters_fn=lambda: release.wait(5) or [],
+                                 counters=_Counters({}))
+    reading = reader.observe(_BUS_ID)
+    release.set()
+    assert not reading.known and reading.error == "GPU reading did not finish within 0.05 s"

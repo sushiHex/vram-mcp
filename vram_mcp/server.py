@@ -212,15 +212,20 @@ def _fmt_free(free_mb) -> str:
     return "unknown (GPU reading unavailable)" if free_mb is None else f"{free_mb} MB"
 
 
-# A Go duration Ollama accepts ("5m", "1h30m", "0.5h"), or -1 for forever.
-_KEEP_ALIVE = re.compile(r"-1|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h))+")
+# One part of a Go duration ("5m", "1h30m", "0.5h"), and each unit in milliseconds.
+_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)")
+_MILLISECONDS = {"ns": 1e-6, "us": 1e-3, "ms": 1, "s": 1e3, "m": 60e3, "h": 3600e3}
 
 
 def _valid_keep_alive(value) -> bool:
-    """A keep-alive that keeps the model loaded: -1, or a non-zero duration.
-    Zero means evict, which is ``unload``'s job, not ``warm``'s."""
-    return (isinstance(value, str) and _KEEP_ALIVE.fullmatch(value) is not None
-            and any(c in "123456789" for c in value))
+    """A keep-alive that keeps the model loaded: -1, or a part of at least 1 ms.
+    Zero means evict, which is ``unload``'s job, not ``warm``'s, and Go reads
+    "0.1ns" as zero. A millisecond stays well clear of how it rounds."""
+    if value == "-1":
+        return True
+    return (isinstance(value, str) and _DURATION_PART.sub("", value) == ""
+            and any(float(number) * _MILLISECONDS[unit] >= 1
+                    for number, unit in _DURATION_PART.findall(value)))
 
 
 def _latest_boundary(entries) -> str | None:
@@ -293,8 +298,11 @@ def _snapshot(correlate: bool = True) -> core.Snapshot:
     if not correlate:
         return core.Snapshot(claims, {}, {})
     pid_map = runner_pid_map()
-    return core.Snapshot(claims, pid_map, _nvml.nvml_busy_map(
-        sorted(set(pid_map.values())), index=_GPU_INDEX))
+    try:
+        return core.Snapshot(claims, pid_map, _nvml.nvml_busy_map(
+            sorted({pid for pids in pid_map.values() for pid in pids}), index=_GPU_INDEX))
+    except _nvml.Stalled as exc:
+        return core.Snapshot(claims, pid_map, {}, busy_error=str(exc))
 
 
 def _coordination_note(status: dict) -> str:
@@ -434,9 +442,11 @@ def _action_result(
         result["summary"] = (f"{action.capitalize()} '{model}': {result['outcome']}. "
                              + (result.get("detail") or result.get("reason") or ""))
     if _AUDIT_ON:
+        # A ledger error's text can name a file, and the audit outlives the call (#50).
+        detail = None if result["reason"] == "coordination_error" else result.get("detail")
         _audit.log_action(action=action, target=model, kind="ollama", actor=by,
                           force=force, outcome=result["outcome"],
-                          detail=result.get("detail") or result.get("reason") or "",
+                          detail=detail or result.get("reason") or "",
                           scope=_ollama.base_url, cap=_EVENT_CAP,
                           fields=_audit_fields(result))
     return result
@@ -482,7 +492,8 @@ def _mutate(model: str, kind: str, force: bool, by: str, perform,
         try:
             result = perform(model)
         except LEDGER_ERRORS as exc:
-            result = {"ok": False, "outcome": "refused", "detail": str(exc)}
+            result = {"ok": False, "outcome": "refused", "reason": "coordination_error",
+                      "detail": str(exc)}
         finally:
             try:
                 finished = _claims.finish_operation(
@@ -508,8 +519,8 @@ def _unload_impl(model: str, force: bool, by: str, *, action: str = "unload") ->
         if not force:
             protected, detail = core.is_protected(name, _snapshot())
             if protected:
-                return {"ok": False, "outcome": "refused", "protected": True,
-                        **detail, "detail": "Model is claimed or recently busy; force=True overrides protection"}
+                return {"ok": False, "outcome": "refused", "protected": True, **detail,
+                        "detail": f"{detail['detail']}; force=True overrides protection"}
         return _ollama.change_residency(name, 0, resident=False)
     return _mutate(model, action, force, by, perform)
 
@@ -604,7 +615,7 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
     if not _valid_keep_alive(keep_alive):
         return _warm_refused(
             "invalid_keep_alive",
-            "keep_alive must be a positive duration (e.g. 5m) or -1; use unload() to evict", model)
+            "keep_alive must be at least 1ms (e.g. 5m) or -1; use unload() to evict", model)
     if strict_fit and force:
         # Strict mode exists so a scoped caller's fit check cannot be skipped.
         return _warm_refused(
