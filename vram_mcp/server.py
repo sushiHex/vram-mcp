@@ -39,7 +39,7 @@ from . import wddm as _wddm
 from ._util import iso, utc_now
 from .gpu import observe_gpu
 from .models import canonical_model
-from .observations import Observation, gpu_scope
+from .observations import Observation, both_process_lists, gpu_scope
 from .validation import nonblank_text
 from .ollama import DEFAULT_BASE_URL, DEFAULT_RESIDENCY_TIMEOUT, OllamaClient
 from .ollama_correlate import runner_pid_map
@@ -189,11 +189,9 @@ def _run_detection(status: dict) -> None:
     try:
         if loaded is not None:
             detect("ollama", _audit.model_holders(loaded), readings["ollama"])
-        if others is not None:
-            covered = readings["processes"]["coverage"]
-            # Without one of NVML's two process lists, its holders would read as gone.
-            if covered["compute_processes"] and covered["graphics_processes"]:
-                detect("process", _audit.process_holders(others, _MEANINGFUL_MB), readings["processes"])
+        # From one process list, the other's holders would read as gone.
+        if others is not None and both_process_lists(readings["processes"].get("coverage")):
+            detect("process", _audit.process_holders(others, _MEANINGFUL_MB), readings["processes"])
         if status["gpus"]:
             gpu, pressure = status["gpus"][0], status["pressure"]
             _audit.maybe_log_sample({
@@ -320,7 +318,7 @@ def _active_claims() -> list[dict] | None:
 
 
 def _full_status() -> dict:
-    """The enriched combined status both status tools share."""
+    """The combined status with every collector attached."""
     return core.combined_status(
         _gpu_reading, _ollama,
         snapshot_fn=_snapshot,

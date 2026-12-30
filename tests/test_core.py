@@ -2,8 +2,8 @@
 
 import pytest
 
-from _fakes import FakeResidencyBackend, gpu_fn, procs_fn
-from vram_mcp import core, wddm
+from _fakes import FakeResidencyBackend, gpu_fn, paging_fn, procs_fn
+from vram_mcp import core
 from vram_mcp.observations import Observation, gpu_scope
 
 
@@ -17,15 +17,9 @@ SUSTAINED_PAGING = {"sustained": True, "active_seconds": 8, "seconds": 10,
                     "peak_percent": 41.5}
 
 
-def paging_fn(*percents):
-    """A paging collector whose window holds ``percents`` (quiet by default)."""
-    window = wddm.Paging(tuple((1.0, p) for p in (percents or (0.0,) * 10)))
-    return lambda: Observation(window, "wddm:pdh", scope=gpu_scope(0))
-
-
 def paging_gap(error):
     """A paging collector that could not read the driver."""
-    return lambda: Observation.unavailable("wddm:pdh", error, scope=gpu_scope(0))
+    return lambda device: Observation.unavailable("wddm:pdh", error, scope=gpu_scope(0))
 
 
 def gb_bytes(gb):
@@ -897,24 +891,18 @@ def test_pressure_sees_ollama_runner_spill():
 def test_combined_status_reads_paging_once_and_forwards_its_summary():
     calls = []
 
-    def reading():
-        calls.append(1)
+    def reading(device):
+        calls.append(device)
         return paging_fn(*[10.0] * 10)()
 
+    processes = Observation([], "procs", scope=gpu_scope(0), device="00000000:2D:00.0")
     status = core.combined_status(
-        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=procs_fn([]), paging_fn=reading,
+        gpu_fn(GPUS_OK), FakeOllama([]), procinfo_fn=lambda: processes, paging_fn=reading,
     )
-    assert len(calls) == 1
+    assert calls == ["00000000:2D:00.0"]     # the GPU the processes were read from
     assert status["pressure"]["paging"] == {
         "sustained": True, "active_seconds": 10, "seconds": 10, "peak_percent": 10.0}
     assert status["observations"]["paging"]["source"] == "wddm:pdh"
-
-
-def test_combined_status_has_no_spill_threshold_parameter():
-    """The non-local threshold was retired with the verdict it gated."""
-    assert not hasattr(core, "SPILL_THRESHOLD_MB")
-    with pytest.raises(TypeError):
-        core.combined_status(gpu_fn(GPUS_OK), FakeOllama([]), spill_threshold_mb=128)
 
 
 def test_combined_status_reads_only_the_ledger_when_nothing_is_loaded():

@@ -16,7 +16,7 @@ from typing import Callable, Optional
 from ._util import bytes_to_mb, utc_now
 from .claims import LEDGER_ERRORS
 from .models import canonical_model, is_runner, offload
-from .observations import Observation
+from .observations import Observation, both_process_lists
 from .validation import is_count, positive_gb
 
 _MB_PER_GB = 1024
@@ -202,9 +202,9 @@ def combined_status(
     residency remains server-wide; only correlated selected-device runners
     contribute to the GPU pressure verdict. Each expensive source is read once.
     Unknown sources retain metadata and return null data, never fabricated zeros.
-    ``paging_fn`` reads the selected GPU's driver paging (an
-    ``Observation`` whose data has ``summary()``); without one, paging is
-    uncovered, and ``ok`` cannot be earned.
+    ``paging_fn`` reads driver paging on the GPU at the process reading's PCI
+    address (an ``Observation`` whose data has ``summary()``); without one,
+    paging is uncovered, and ``ok`` cannot be earned.
     """
     gpu_reading = gpu_status_fn()
     # A status describes one device. Never borrow headroom from another GPU.
@@ -258,9 +258,7 @@ def combined_status(
         # is elsewhere only if the whole table was read and does not list it. Of
         # several that may serve a model, all must agree.
         on_gpu = {p["pid"] for p in table}
-        complete = process_reading.known and all(
-            (process_reading.coverage or {}).get(f"{kind}_processes")
-            for kind in ("compute", "graphics"))
+        complete = process_reading.known and both_process_lists(process_reading.coverage)
         pressure_models = []
         for m in loaded:
             pids = set(snap.pid_map.get(m["name"], ())) if snap is not None else set()
@@ -269,7 +267,7 @@ def combined_status(
             elif not pids or pids & on_gpu or not complete:
                 unplaced.append(m)
 
-    paging_reading = (paging_fn() if paging_fn is not None
+    paging_reading = (paging_fn(process_reading.device) if paging_fn is not None
                       else Observation.unavailable("paging", _NO_PAGING_READER))
     if paging_fn is not None:
         observations["paging"] = paging_reading.metadata()

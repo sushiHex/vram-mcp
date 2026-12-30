@@ -259,7 +259,6 @@ def warmed(monkeypatch, tmp_path):
     """server._warm_impl against a fake Ollama, with a real audit file."""
     events = tmp_path / "events.jsonl"
     session = _Session([[_row(10_000 * _MIB, 7_000 * _MIB, name="m:latest")]], post_takes=2.5)
-    monkeypatch.setattr(server._claims, "_DEFAULT_PATH", tmp_path / "claims.json")
     monkeypatch.setattr(server, "_AUDIT_ON", True)
     monkeypatch.setattr(server._ollama, "session", session)
     monkeypatch.setattr(server._audit, "log_action", lambda **kw: _REAL_LOG_ACTION(

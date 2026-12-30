@@ -32,72 +32,42 @@ def _write_manifest(manifests_root, registry_host, namespace, name, tag, model_d
 # ---------------------------------------------------------------- digests
 
 
-def test_extract_blob_digests_from_real_cmdline():
-    cmdline = (
-        r"C:\Ollama\llama-server.exe --model "
-        rf"C:\Users\x\.ollama\models\blobs\sha256-{_REAL_DIGEST} --port 12288"
-    )
-    assert oc._extract_blob_digests(cmdline) == [_REAL_DIGEST]
-
-
-def test_extract_blob_digests_quoted_spaced_path():
+@pytest.mark.parametrize(("cmdline", "expected"), [
+    pytest.param(r"C:\Ollama\llama-server.exe --model "
+                 rf"C:\Users\x\.ollama\models\blobs\sha256-{_REAL_DIGEST} --port 12288",
+                 [_REAL_DIGEST], id="real"),
     # A username with a space plus shell quoting must not truncate the digest.
-    cmdline = (
-        r'"C:\Program Files\Ollama\llama-server.exe" --model '
-        rf'"C:\Users\John Smith\.ollama\models\blobs\sha256-{_REAL_DIGEST}" --port 1'
-    )
-    assert oc._extract_blob_digests(cmdline) == [_REAL_DIGEST]
-
-
-def test_extract_blob_digests_multiple_blobs_multimodal():
-    # --model plus --mmproj (multimodal runner) → both digests returned, in order.
-    cmdline = (
-        rf"llama-server.exe --model C:\x\blobs\sha256-{_REAL_DIGEST} "
-        rf"--mmproj C:\x\blobs\sha256-{_MMPROJ_DIGEST} --port 1"
-    )
-    assert oc._extract_blob_digests(cmdline) == [_REAL_DIGEST, _MMPROJ_DIGEST]
-
-
-def test_extract_blob_digests_lowercases_and_dedupes():
-    upper = _REAL_DIGEST.upper()
-    cmdline = rf"exe --model /a/sha256-{upper} --draft /b/sha256-{_REAL_DIGEST}"
-    assert oc._extract_blob_digests(cmdline) == [_REAL_DIGEST]
-
-
-def test_extract_blob_digests_none_found():
-    assert oc._extract_blob_digests("llama-server.exe --port 12288") == []
-
-
-def test_extract_blob_digests_short_hash_not_matched():
-    # A malformed/truncated digest (not 64 hex chars) is never extracted —
-    # never guess a partial match.
-    assert oc._extract_blob_digests("llama-server.exe --model /x/sha256-abc123") == []
+    pytest.param(r'"C:\Program Files\Ollama\llama-server.exe" --model '
+                 rf'"C:\Users\John Smith\.ollama\models\blobs\sha256-{_REAL_DIGEST}" --port 1',
+                 [_REAL_DIGEST], id="quoted-spaced"),
+    # --model plus --mmproj (multimodal runner): both digests, in order.
+    pytest.param(rf"llama-server.exe --model C:\x\blobs\sha256-{_REAL_DIGEST} "
+                 rf"--mmproj C:\x\blobs\sha256-{_MMPROJ_DIGEST} --port 1",
+                 [_REAL_DIGEST, _MMPROJ_DIGEST], id="multimodal"),
+    pytest.param(rf"exe --model /a/sha256-{_REAL_DIGEST.upper()} --draft /b/sha256-{_REAL_DIGEST}",
+                 [_REAL_DIGEST], id="lowercased-deduplicated"),
+    pytest.param("llama-server.exe --port 12288", [], id="none"),
+    # Not 64 hex characters: never guess from a partial match.
+    pytest.param("llama-server.exe --model /x/sha256-abc123", [], id="short-hash"),
+])
+def test_extract_blob_digests(cmdline, expected):
+    assert oc._extract_blob_digests(cmdline) == expected
 
 
 # ---------------------------------------------------------- digest → tags
 
 
-def test_digest_to_tags_library_namespace(tmp_path):
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "registry.ollama.ai", "library", "qwen3", "8b", "abc123")
-    assert oc._digest_to_tags(manifests) == {"abc123": {"qwen3:8b"}}
-
-
-def test_digest_to_tags_non_library_namespace(tmp_path):
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "registry.ollama.ai", "someuser", "mymodel", "latest", "abc123")
-    assert oc._digest_to_tags(manifests) == {"abc123": {"someuser/mymodel:latest"}}
-
-
-def test_digest_to_tags_hf_co_host_preserved(tmp_path):
+@pytest.mark.parametrize(("parts", "expected"), [
+    (("registry.ollama.ai", "library", "qwen3", "8b"), "qwen3:8b"),
+    (("registry.ollama.ai", "someuser", "mymodel", "latest"), "someuser/mymodel:latest"),
     # Any non-official registry host stays in the name, as in Ollama's /api/ps
     # (verified against real hf.co manifests), here in canonical lower case.
-    manifests = tmp_path / "manifests"
-    _write_manifest(manifests, "hf.co", "NousResearch",
-                    "Hermes-4.3-36B-GGUF", "q4_K_M", "abc123")
-    assert oc._digest_to_tags(manifests) == {
-        "abc123": {"hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m"},
-    }
+    (("hf.co", "NousResearch", "Hermes-4.3-36B-GGUF", "q4_K_M"),
+     "hf.co/nousresearch/hermes-4.3-36b-gguf:q4_k_m"),
+])
+def test_digest_to_tags_names_a_manifest_by_its_path(tmp_path, parts, expected):
+    _write_manifest(tmp_path / "manifests", *parts, "abc123")
+    assert oc._digest_to_tags(tmp_path / "manifests") == {"abc123": {expected}}
 
 
 def test_digest_to_tags_shared_digest_multimap(tmp_path):

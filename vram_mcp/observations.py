@@ -16,6 +16,13 @@ def gpu_scope(index: int) -> str:
     return f"gpu:index={index}"
 
 
+def both_process_lists(coverage: dict[str, bool] | None) -> bool:
+    """Whether NVML gave both of its process lists. Without one, a process that
+    is missing may only be unlisted, so absence proves nothing."""
+    coverage = coverage or {}
+    return bool(coverage.get("compute_processes") and coverage.get("graphics_processes"))
+
+
 @dataclass(frozen=True)
 class Observation(Generic[T]):
     data: T | None

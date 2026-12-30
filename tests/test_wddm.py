@@ -440,9 +440,8 @@ class _Engines:
 
 def _paging_monitor(**kwargs):
     clock, engines = _Clock(), _Engines()
-    kwargs.setdefault("bus_id_fn", lambda: _BUS_ID)
-    monitor = wddm.PagingMonitor(0, adapters_fn=lambda: _ADAPTERS, counters=engines,
-                                 clock=clock, **kwargs)
+    kwargs.setdefault("adapters_fn", lambda: _ADAPTERS)
+    monitor = wddm.PagingMonitor(0, counters=engines, clock=clock, **kwargs)
     return monitor, engines, clock
 
 
@@ -473,7 +472,7 @@ def _lengths(reading):
 def test_a_monitor_never_sampled_reports_it_is_not_running():
     monitor, _, _ = _paging_monitor()
 
-    reading = monitor.observe()
+    reading = monitor.observe(_BUS_ID)
 
     assert not reading.known
     assert reading.error == "the paging sampler is not running"
@@ -491,7 +490,7 @@ def test_paging_percent_is_engine_time_over_elapsed_clock_time():
               [_system(0, 1 * _TICKS + step * _TICKS // 4),
                _system(1, 2 * _TICKS + step * _TICKS // 4)], seconds=2.0)
 
-    reading = monitor.observe()
+    reading = monitor.observe(_BUS_ID)
 
     assert reading.known
     assert _percents(reading) == pytest.approx([25.0] * 5)
@@ -503,7 +502,7 @@ def test_a_quiet_system_process_reads_zero_percent():
     monitor, engines, clock = _paging_monitor()
     _fill(monitor, engines, clock, 5)
 
-    reading = monitor.observe()
+    reading = monitor.observe(_BUS_ID)
 
     assert _percents(reading) == [0.0] * 5
     assert reading.data.sustained is False
@@ -513,22 +512,22 @@ def test_the_window_needs_five_seconds_before_it_is_judged():
     monitor, engines, clock = _paging_monitor()
 
     _fill(monitor, engines, clock, 4)
-    early = monitor.observe()
+    early = monitor.observe(_BUS_ID)
     assert not early.known
     assert early.error == "paging history is still being collected (4 of 5 s)"
 
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)])
-    assert monitor.observe().known
+    assert monitor.observe(_BUS_ID).known
 
 
 def test_history_is_counted_in_seconds_not_samples():
     monitor, engines, clock = _paging_monitor(interval=0.5)
 
     _fill(monitor, engines, clock, 9, seconds=0.5)          # 4.5 s: nine intervals
-    assert not monitor.observe().known
+    assert not monitor.observe(_BUS_ID).known
 
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)], seconds=0.5)
-    reading = monitor.observe()
+    reading = monitor.observe(_BUS_ID)
     assert reading.known                                    # ten intervals: 5 s
     assert len(reading.data.intervals) == 10
 
@@ -537,14 +536,14 @@ def test_the_first_reading_only_sets_the_baseline():
     monitor, engines, clock = _paging_monitor()
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)])
 
-    assert monitor.observe().error == "paging history is still being collected (0 of 5 s)"
+    assert monitor.observe(_BUS_ID).error == "paging history is still being collected (0 of 5 s)"
 
 
 def test_the_window_keeps_only_the_latest_ten_seconds():
     monitor, engines, clock = _paging_monitor()
     _fill(monitor, engines, clock, 12, busy_ticks=_TICKS // 10)   # 10% each
 
-    reading = monitor.observe()
+    reading = monitor.observe(_BUS_ID)
 
     assert reading.data.seconds == pytest.approx(wddm.PAGING_WINDOW_SECONDS)
     assert len(reading.data.intervals) == 10
@@ -556,19 +555,19 @@ def test_old_activity_ages_out_of_the_window_by_the_clock():
     monitor, engines, clock = _paging_monitor(interval=2.0)
     _fill(monitor, engines, clock, 5, busy_ticks=_TICKS // 5,    # 0.2 s per 2 s
           seconds=2.0)
-    assert monitor.observe().data.sustained is True          # ten active seconds
+    assert monitor.observe(_BUS_ID).data.sustained is True          # ten active seconds
 
     # Four seconds on, the sampler is not yet stale (3 x 2 s), and the oldest
     # intervals have left the window.
     clock.now += 4.0
-    later = monitor.observe()
+    later = monitor.observe(_BUS_ID)
     assert later.known
     assert later.data.sustained is True
     assert later.data.seconds == pytest.approx(6.0)
 
     # Five seconds on: the oldest remaining interval is clipped to one second.
     clock.now += 1.0
-    clipped = monitor.observe()
+    clipped = monitor.observe(_BUS_ID)
     assert _lengths(clipped) == pytest.approx([1.0, 2.0, 2.0])
     assert clipped.data.active_seconds == pytest.approx(5.0)
     assert clipped.data.sustained is True
@@ -576,7 +575,7 @@ def test_old_activity_ages_out_of_the_window_by_the_clock():
     # Just under six seconds on: only 4.1 s of activity remain, too little
     # history to judge, though the sampler is still within three of its intervals.
     clock.now += 0.9
-    aged = monitor.observe()
+    aged = monitor.observe(_BUS_ID)
     assert not aged.known
     assert aged.error == "paging history is still being collected (4 of 5 s)"
 
@@ -587,7 +586,7 @@ def test_a_window_is_clipped_to_its_start():
 
     clock.now += 3.0                    # window now starts 7 s before the last sample
 
-    assert _lengths(monitor.observe()) == pytest.approx([1.0, 2.0, 2.0, 2.0])
+    assert _lengths(monitor.observe(_BUS_ID)) == pytest.approx([1.0, 2.0, 2.0, 2.0])
 
 
 def test_five_active_three_second_intervals_then_quiet_is_not_sustained():
@@ -599,20 +598,20 @@ def test_five_active_three_second_intervals_then_quiet_is_not_sustained():
     for _ in range(5):
         total += _TICKS * 6 // 10                           # 0.6 s per 3 s: 20%
         _tick(monitor, engines, clock, [_system(0, total)], seconds=3.0)
-    busy = monitor.observe()
+    busy = monitor.observe(_BUS_ID)
     assert busy.data.sustained is True
     assert busy.data.seconds == pytest.approx(10.0)
 
     for _ in range(6):
         _tick(monitor, engines, clock, [_system(0, total)])
     # 6 quiet seconds: 3 + 1 s of the two newest active intervals remain.
-    partial = monitor.observe()
+    partial = monitor.observe(_BUS_ID)
     assert partial.data.active_seconds == pytest.approx(4.0)
     assert partial.data.sustained is False
 
     for _ in range(6):
         _tick(monitor, engines, clock, [_system(0, total)])
-    quiet = monitor.observe()
+    quiet = monitor.observe(_BUS_ID)
     assert quiet.known
     assert quiet.data.active_seconds == 0
     assert quiet.data.sustained is False
@@ -621,21 +620,21 @@ def test_five_active_three_second_intervals_then_quiet_is_not_sustained():
 def test_a_failed_reading_clears_the_window_and_is_reported():
     monitor, engines, clock = _paging_monitor()
     _fill(monitor, engines, clock, 6)
-    assert monitor.observe().known
+    assert monitor.observe(_BUS_ID).known
 
     engines.error = OSError("PdhCollectQueryData failed")
     _tick(monitor, engines, clock, [])
-    failed = monitor.observe()
+    failed = monitor.observe(_BUS_ID)
     assert not failed.known
     assert failed.error == "PdhCollectQueryData failed"
 
     # The gap must not join two windows: collection starts over.
     engines.error = None
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)])
-    assert monitor.observe().error == "paging history is still being collected (0 of 5 s)"
+    assert monitor.observe(_BUS_ID).error == "paging history is still being collected (0 of 5 s)"
     for _ in range(5):
         _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)])
-    assert monitor.observe().known
+    assert monitor.observe(_BUS_ID).known
 
 
 def test_an_adapter_with_no_system_engine_counters_is_reported_not_quiet():
@@ -644,7 +643,7 @@ def test_an_adapter_with_no_system_engine_counters_is_reported_not_quiet():
 
     _tick(monitor, engines, clock, [_engine(10, _SELECTED, 0, 7)])
 
-    reading = monitor.observe()
+    reading = monitor.observe(_BUS_ID)
     assert not reading.known
     assert "no engine counters" in reading.error
 
@@ -662,18 +661,106 @@ def test_a_gap_does_not_turn_the_next_reading_into_one_long_interval():
     for _ in range(5):
         _tick(monitor, engines, clock, [_system(0, 500 * _TICKS)])
 
-    assert _percents(monitor.observe()) == [0.0] * 5
+    assert _percents(monitor.observe(_BUS_ID)) == [0.0] * 5
 
 
-def test_an_unresolvable_adapter_is_reported_and_retried():
-    addresses = iter([None, _BUS_ID, _BUS_ID])
-    monitor, engines, clock = _paging_monitor(bus_id_fn=lambda: next(addresses))
+def test_the_history_is_already_there_when_nvml_first_names_the_gpu():
+    """An idle server samples without NVML, so nothing knows the GPU until a call
+    does. The address then outlives a reading NVML could not take."""
+    monitor, engines, clock = _paging_monitor()
+    _fill(monitor, engines, clock, 6)
 
+    assert monitor.observe(None).error == "NVML did not report the GPU's PCI address"
+    assert monitor.observe(_BUS_ID).known
+    assert monitor.observe(None).known
+
+
+def test_only_the_selected_adapters_engines_are_judged():
+    monitor, engines, clock = _paging_monitor()
+    for step in range(7):
+        _tick(monitor, engines, clock, [
+            _system(0, 0), _engine(4, _OTHER, 0, step * _TICKS // 2)])
+
+    assert _percents(monitor.observe(_BUS_ID)) == [0.0] * 6
+    assert _percents(monitor.observe("00000000:41:00.0")) == pytest.approx([50.0] * 6)
+
+
+def test_history_from_before_a_new_luid_is_not_joined_to_it():
+    # A driver update gave the same GPU a new LUID.
+    updated = 0x0000_0000_0001_53AF
+    adapters = list(_ADAPTERS)
+    monitor, engines, clock = _paging_monitor(adapters_fn=lambda: adapters)
+    _fill(monitor, engines, clock, 8)
+    adapters[0] = (updated, (0x2D, 0, 0))
+
+    for _ in range(3):
+        _tick(monitor, engines, clock, [_engine(4, updated, 0, 5 * _TICKS)])
+
+    assert monitor.observe(_BUS_ID).error == "paging history is still being collected (2 of 5 s)"
+
+
+def test_only_a_sampler_that_still_answers_is_waited_for(monkeypatch):
+    """A stalled counter query must not cost every status call the full wait."""
+    monitor, engines, clock = _paging_monitor()
+    waits = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        clock.now += timeout
+
+    monkeypatch.setattr(monitor._changed, "wait", wait)
+
+    def waited():
+        waits.clear()
+        assert not monitor.observe(_BUS_ID).known
+        return sum(waits)
+
+    assert waited() == 0                                # never started
+    monitor._thread = threading.current_thread()        # started, but nothing samples
+    assert waited() == pytest.approx(8, abs=1)          # the first reading may be near
+    assert waited() == 0                                # it never came
     _tick(monitor, engines, clock, [_system(0, 0)])
-    assert monitor.observe().error == "NVML did not report the GPU's PCI address"
+    assert waited() == pytest.approx(3, abs=1)          # it did, so the next may too
+    assert waited() == 0
 
-    _tick(monitor, engines, clock, [_system(0, 0)])
-    assert monitor.observe().error == "paging history is still being collected (0 of 5 s)"
+
+def test_a_concurrent_call_cannot_swap_the_adapter(monkeypatch):
+    monitor, engines, clock = _paging_monitor()
+    for step in range(7):
+        _tick(monitor, engines, clock, [
+            _system(0, 0), _engine(4, _OTHER, 0, step * _TICKS // 2)])
+    bounded = wddm._nvml.bounded
+
+    def overtaken(kind, read):
+        monitor._bus_id = "00000000:41:00.0"            # another call's address
+        return bounded(kind, read)
+
+    monkeypatch.setattr(wddm._nvml, "bounded", overtaken)
+    assert _percents(monitor.observe(_BUS_ID)) == [0.0] * 6
+
+
+def test_an_unexpected_failure_is_reported_never_raised():
+    def broken():
+        raise AttributeError("no such export")
+
+    monitor, _, _ = _paging_monitor(adapters_fn=broken)
+    assert monitor.observe(_BUS_ID).error == "no such export"
+
+    monitor, engines, clock = _paging_monitor()
+    _tick(monitor, engines, clock, [(None, 0, 0)])      # a malformed counter row
+    assert not monitor.observe(_BUS_ID).known
+    _fill(monitor, engines, clock, 5)
+    assert monitor.observe(_BUS_ID).known               # and it is only a gap
+
+
+def test_a_stalled_adapter_listing_does_not_hang_the_paging_reading(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(wddm._nvml, "NVML_TIMEOUT_SECONDS", 0.05)
+    monitor, engines, clock = _paging_monitor(adapters_fn=lambda: release.wait(5) or [])
+    _fill(monitor, engines, clock, 6)
+    reading = monitor.observe(_BUS_ID)
+    release.set()
+    assert not reading.known and reading.error == "GPU reading did not finish within 0.05 s"
 
 
 def test_an_engine_counter_that_decreased_contributes_nothing_that_interval():
@@ -686,7 +773,7 @@ def test_an_engine_counter_that_decreased_contributes_nothing_that_interval():
     for _ in range(3):
         _tick(monitor, engines, clock, [_system(0, 3.25 * _TICKS), _system(1, 100.5 * _TICKS)])
 
-    assert _percents(monitor.observe()) == pytest.approx([50.0, 25.0, 0.0, 0.0, 0.0])
+    assert _percents(monitor.observe(_BUS_ID)) == pytest.approx([50.0, 25.0, 0.0, 0.0, 0.0])
 
 
 def test_an_engine_that_appears_contributes_nothing_until_its_next_interval():
@@ -698,7 +785,7 @@ def test_an_engine_that_appears_contributes_nothing_until_its_next_interval():
     for _ in range(3):
         _tick(monitor, engines, clock, [_system(0, 100 * _TICKS), _system(1, 5000.1 * _TICKS)])
 
-    assert _percents(monitor.observe()) == pytest.approx([0.0, 10.0, 0.0, 0.0, 0.0])
+    assert _percents(monitor.observe(_BUS_ID)) == pytest.approx([0.0, 10.0, 0.0, 0.0, 0.0])
 
 
 def test_an_engine_that_vanishes_is_forgotten_not_counted_as_a_decrease():
@@ -708,7 +795,7 @@ def test_an_engine_that_vanishes_is_forgotten_not_counted_as_a_decrease():
     for _ in range(4):
         _tick(monitor, engines, clock, [_system(0, 100.5 * _TICKS)])
 
-    assert _percents(monitor.observe()) == pytest.approx([50.0, 0.0, 0.0, 0.0, 0.0])
+    assert _percents(monitor.observe(_BUS_ID)) == pytest.approx([50.0, 0.0, 0.0, 0.0, 0.0])
 
 
 def test_a_sampler_that_stopped_is_reported_once_its_last_reading_is_stale():
@@ -716,10 +803,10 @@ def test_a_sampler_that_stopped_is_reported_once_its_last_reading_is_stale():
     _fill(monitor, engines, clock, 6)
 
     clock.now += 3.0                    # three intervals old: still current
-    assert monitor.observe().known
+    assert monitor.observe(_BUS_ID).known
 
     clock.now += 0.5
-    stale = monitor.observe()
+    stale = monitor.observe(_BUS_ID)
     assert not stale.known
     assert stale.error == "the paging sampler stopped"
 
@@ -729,9 +816,9 @@ def test_staleness_scales_with_the_sampling_interval():
     _fill(monitor, engines, clock, 10, seconds=0.5)
 
     clock.now += 1.5
-    assert monitor.observe().known
+    assert monitor.observe(_BUS_ID).known
     clock.now += 0.1
-    assert monitor.observe().error == "the paging sampler stopped"
+    assert monitor.observe(_BUS_ID).error == "the paging sampler stopped"
 
 
 def test_a_long_interval_clears_the_window_and_the_next_reading_is_a_baseline():
@@ -739,17 +826,17 @@ def test_a_long_interval_clears_the_window_and_the_next_reading_is_a_baseline():
     must not be averaged into the window, and old activity must not outlive it."""
     monitor, engines, clock = _paging_monitor()
     _fill(monitor, engines, clock, 10, busy_ticks=_TICKS // 5)      # 20%: sustained
-    assert monitor.observe().data.sustained is True
+    assert monitor.observe(_BUS_ID).data.sustained is True
 
     _tick(monitor, engines, clock, [_system(0, 12 * _TICKS)], seconds=60.0)
-    cleared = monitor.observe()
+    cleared = monitor.observe(_BUS_ID)
     assert not cleared.known
     assert cleared.error == "paging history is still being collected (0 of 5 s)"
 
     quiet = [_system(0, 12 * _TICKS)]
     for _ in range(5):
         _tick(monitor, engines, clock, quiet)
-    judged = monitor.observe()
+    judged = monitor.observe(_BUS_ID)
     assert _percents(judged) == [0.0] * 5
     assert judged.data.sustained is False
 
@@ -757,11 +844,11 @@ def test_a_long_interval_clears_the_window_and_the_next_reading_is_a_baseline():
 def test_an_interval_of_exactly_three_times_the_sampling_interval_still_counts():
     monitor, engines, clock = _paging_monitor(interval=1.0)
     _fill(monitor, engines, clock, 5)
-    assert len(monitor.observe().data.intervals) == 5
+    assert len(monitor.observe(_BUS_ID).data.intervals) == 5
 
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS + 3 * _TICKS // 2)], seconds=3.0)
 
-    data = monitor.observe().data
+    data = monitor.observe(_BUS_ID).data
     assert len(data.intervals) == 6
     assert data.intervals[-1] == pytest.approx((3.0, 50.0))     # 1.5 s busy over 3 s
 
@@ -772,7 +859,7 @@ def test_an_interval_just_over_three_times_the_sampling_interval_clears():
 
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)], seconds=3.01)
 
-    assert monitor.observe().error == "paging history is still being collected (0 of 5 s)"
+    assert monitor.observe(_BUS_ID).error == "paging history is still being collected (0 of 5 s)"
 
 
 def test_the_long_interval_threshold_scales_with_the_sampling_interval():
@@ -780,9 +867,9 @@ def test_the_long_interval_threshold_scales_with_the_sampling_interval():
     _fill(monitor, engines, clock, 10, seconds=0.5)
 
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)], seconds=1.5)   # 3 x 0.5
-    assert len(monitor.observe().data.intervals) == 11
+    assert len(monitor.observe(_BUS_ID).data.intervals) == 11
     _tick(monitor, engines, clock, [_system(0, 10 * _TICKS)], seconds=1.6)
-    assert not monitor.observe().known
+    assert not monitor.observe(_BUS_ID).known
 
 
 def test_a_reading_error_is_reported_ahead_of_staleness():
@@ -793,7 +880,7 @@ def test_a_reading_error_is_reported_ahead_of_staleness():
 
     clock.now += 60.0
 
-    assert monitor.observe().error == "counters gone"
+    assert monitor.observe(_BUS_ID).error == "counters gone"
 
 
 def test_a_stalled_adapter_read_is_unavailable_not_a_hang(monkeypatch):

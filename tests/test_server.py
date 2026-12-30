@@ -5,12 +5,13 @@ fails these tests rather than skipping them. Every audit call here is monkeypatc
 the real ``~/.cache/vram-mcp`` files.
 """
 import json
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
-from _fakes import FakeResidencyBackend, FakeResponse, gpu_fn, procs_fn
-from vram_mcp import core, server, wddm
+from _fakes import FakeResidencyBackend, FakeResponse, gpu_fn, paging_fn, procs_fn
+from vram_mcp import core, server
 from vram_mcp.observations import Observation, gpu_scope
 
 # Captured before any fixture replaces it, for tests that need the real one.
@@ -18,9 +19,8 @@ _REAL_COMBINED_STATUS = core.combined_status
 
 
 @pytest.fixture(autouse=True)
-def isolated_runtime(monkeypatch, tmp_path):
+def isolated_runtime(monkeypatch):
     import requests
-    monkeypatch.setattr(server._claims, "_DEFAULT_PATH", tmp_path / "claims.json")
     monkeypatch.setattr(server._audit, "log_action", lambda **kwargs: None)
     def forbidden(*args, **kwargs):
         raise AssertionError("Tests must inject network and GPU collectors")
@@ -119,11 +119,9 @@ def test_run_detection_samples_the_unexplained_spill_not_the_raw_non_local(audit
     assert "non_local_mb" not in sample
 
 
-class _StubPaging:
+def _quiet_paging():
     """A paging monitor whose window is quiet (non-sustained)."""
-
-    def observe(self):
-        return Observation(wddm.Paging(((1.0, 0.0),) * 10), "wddm:pdh", scope=gpu_scope(0))
+    return SimpleNamespace(observe=paging_fn())
 
 
 def _capture_combined_status(monkeypatch):
@@ -140,11 +138,10 @@ def _capture_combined_status(monkeypatch):
 def test_full_status_reads_paging_from_the_monitor(monkeypatch):
     """Without paging_fn the verdict could never be `ok` or `thrashing`."""
     seen = _capture_combined_status(monkeypatch)
-    paging = _StubPaging()
+    paging = _quiet_paging()
     monkeypatch.setattr(server, "_paging", paging)
     server._full_status()
     assert seen["paging_fn"] == paging.observe
-    assert "spill_threshold_mb" not in seen
 
 
 def test_full_status_has_no_paging_reader_where_there_is_no_monitor(monkeypatch):
@@ -158,10 +155,6 @@ def test_full_status_has_no_paging_reader_where_there_is_no_monitor(monkeypatch)
 def test_the_monitor_exists_on_windows_only():
     import sys
     assert (server._paging is not None) == (sys.platform == "win32")
-
-
-def test_the_spill_knob_is_gone():
-    assert not hasattr(server, "_SPILL_MB")
 
 
 def test_reserve_tool_surfaces_a_rejected_gb_as_a_structured_error(tmp_path):
@@ -212,7 +205,7 @@ def test_status_summary_says_why_pressure_is_unknown(monkeypatch):
 def test_status_summary_stays_terse_when_pressure_is_ok(monkeypatch):
     """"No VRAM pressure detected." adds nothing to "pressure: ok"."""
     _idle_status_sources(monkeypatch)
-    monkeypatch.setattr(server, "_paging", _StubPaging())
+    monkeypatch.setattr(server, "_paging", _quiet_paging())
 
     status = server._vram_status_impl()
     assert status["pressure"]["state"] == "ok"
@@ -227,7 +220,7 @@ def test_status_summary_names_runtimes_outside_the_configured_ollama(monkeypatch
         {"index": 0, "total_mb": 24576, "used_mb": 21374, "free_mb": 2953}]))
     monkeypatch.setattr(server, "_procinfo_table", procs_fn([
         {"pid": 86776, "size_mb": None, "name": "llama-server.exe", "kind": "compute"}]))
-    monkeypatch.setattr(server, "_paging", _StubPaging())
+    monkeypatch.setattr(server, "_paging", _quiet_paging())
 
     status = server._vram_status_impl()
     assert status["unmonitored_runtimes"] == [{"pid": 86776, "name": "llama-server.exe"}]

@@ -77,8 +77,7 @@ def reading():
 
 
 @pytest.fixture
-def manager(tmp_path, monkeypatch, profile_path, process, calls, reading):
-    monkeypatch.setattr(claims, '_DEFAULT_PATH', tmp_path / 'claims.json')
+def manager(profile_path, process, calls, reading):
     def spawn(*args, **kwargs):
         calls.append((args, kwargs))
         return process

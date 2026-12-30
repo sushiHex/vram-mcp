@@ -106,6 +106,14 @@ def test_num_ctx_is_forwarded_as_an_ollama_option():
     assert "options" not in session.post_calls[1]["json"]
 
 
+def test_a_request_that_could_not_be_sent_is_not_an_interrupted_one():
+    """requests raises a plain OSError for a bad CA bundle. Calling that "it may
+    still be running" would hold the model's operation lease for nothing."""
+    session = FakeSession(raise_on="post", post_error=OSError("invalid CA bundle"))
+    with pytest.raises(OSError, match="CA bundle"):
+        OllamaClient(session=session).change_residency("llama3", "5m", resident=True)
+
+
 def test_a_read_timeout_is_a_distinct_unknown_outcome():
     """A slow load used to read as a generic interruption; the caller could not
     tell "Ollama took longer than we waited" from a broken connection."""

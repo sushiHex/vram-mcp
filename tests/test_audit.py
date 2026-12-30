@@ -392,19 +392,11 @@ def _boom(*_a, **_k):
     raise OSError("disk on fire")
 
 
-def test_maybe_log_sample_never_raises_on_state_write_failure(tmp_path, monkeypatch):
-    # A failing state write must degrade to "no sample", never to an exception:
-    # the audit may never break a tool call.
-    monkeypatch.setattr(audit, "save_json_atomic", _boom)
-    assert audit.maybe_log_sample(
-        _sample(), state_path=tmp_path / "s.json",
-        log_path=tmp_path / "e.jsonl") is False
-
-
-def test_maybe_log_sample_never_raises_on_event_append_failure(tmp_path, monkeypatch):
-    # Same contract on the far side of the throttle: the events append is the
-    # second, independently-locked write and it can fail on its own.
-    monkeypatch.setattr(audit, "append_jsonl_capped", _boom)
+# The throttle's state and the event are separately locked writes, and either can
+# fail. Both must degrade to "no sample": the audit may never break a tool call.
+@pytest.mark.parametrize("write", ["save_json_atomic", "append_jsonl_capped"])
+def test_maybe_log_sample_never_raises_on_a_failed_write(tmp_path, monkeypatch, write):
+    monkeypatch.setattr(audit, write, _boom)
     assert audit.maybe_log_sample(
         _sample(), state_path=tmp_path / "s.json",
         log_path=tmp_path / "e.jsonl") is False
@@ -425,6 +417,34 @@ def test_maybe_log_sample_survives_a_directory_where_the_state_file_belongs(tmp_
     result = audit.maybe_log_sample(
         _sample(), state_path=state, log_path=tmp_path / "e.jsonl")
     assert isinstance(result, bool)
+
+
+@pytest.mark.parametrize("line", ["5", "null", '"text"', "[1]"])
+def test_a_damaged_log_line_is_skipped_by_every_filter(tmp_path, line):
+    log = tmp_path / "e.jsonl"
+    audit.log_action(action="unload", target="m", kind="ollama", path=log)
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    for filters in ({}, {"type": "action"}, {"model": "m"}, {"since": "2020"}):
+        assert [e["action"] for e in audit.read_events(path=log, **filters)] == ["unload"]
+
+
+def test_a_row_without_a_usable_time_is_not_within_any_window(tmp_path):
+    log = tmp_path / "e.jsonl"
+    log.write_text('{"ts": null}\n{"ts": 5}\n{}\n', encoding="utf-8")
+    assert audit.read_events(path=log, since="2020") == []
+    assert len(audit.read_events(path=log)) == 3
+
+
+def test_a_damaged_log_line_does_not_stop_disappearances_being_noticed(tmp_path):
+    log, seen = tmp_path / "e.jsonl", tmp_path / "s.json"
+    log.write_text("5\n", encoding="utf-8")
+    model = {"key": "ollama:m", "target": "m", "kind": "ollama", "size_mb": 5}
+    for holders in ([model], []):
+        emitted = audit.detect_and_log(
+            holders, kind="ollama", scope="s", observed_at="2026-07-16T18:00:00+00:00",
+            last_seen_path=seen, log_path=log)
+    assert [e["type"] for e in emitted] == ["disappeared"]
 
 
 def test_summarize_samples_reports_falling_trend():

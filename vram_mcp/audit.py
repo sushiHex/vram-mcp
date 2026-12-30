@@ -110,11 +110,13 @@ def read_events(*, model: str | None = None, type: str | None = None,
     canonical = _canonical_target(model, "ollama") if model is not None else None
 
     def wanted(r) -> bool:
-        return ((model is None
-                 or (_canonical_target(r.get("target"), r.get("kind")) == canonical
-                     if r.get("kind") == "ollama" else r.get("target") == model))
+        return (isinstance(r, dict)     # any JSON can be on a damaged line
+                and (model is None
+                     or (_canonical_target(r.get("target"), r.get("kind")) == canonical
+                         if r.get("kind") == "ollama" else r.get("target") == model))
                 and (type is None or r.get("type") == type)
-                and (since is None or r.get("ts", "") >= since)  # ISO-Z sorts lexically
+                and (since is None                              # ISO-Z sorts lexically
+                     or isinstance(r.get("ts"), str) and r["ts"] >= since)
                 and (scope is None or r.get("scope") == scope))
 
     rows = list(islice(filter(wanted, iter_jsonl_newest_first(path)), limit))
@@ -201,26 +203,17 @@ def _scope_slot(state: dict, scope: str) -> dict:
     return slot
 
 
-def _normalize_holder(holder: dict) -> dict:
-    normalized = dict(holder)
-    kind = normalized.get("kind")
-    target = _canonical_target(normalized.get("target"), kind)
-    normalized["target"] = target
-    if kind == "ollama":
-        normalized["key"] = f"ollama:{target}"
-    return normalized
-
-
 def _normalize_holder_map(holders) -> dict:
     """Valid holders keyed by identity; anything else is dropped."""
     normalized = {}
     for holder in holders:
         if not isinstance(holder, dict) or holder.get("kind") not in _HOLDER_KINDS:
             continue
-        item = _normalize_holder(holder)
-        key = item.get("key")
+        kind = holder["kind"]
+        target = _canonical_target(holder.get("target"), kind)
+        key = f"ollama:{target}" if kind == "ollama" else holder.get("key")
         if key:
-            normalized[key] = item
+            normalized[key] = {**holder, "target": target, "key": key}
     return normalized
 
 
@@ -340,31 +333,22 @@ def summarize_samples(rows: list[dict]) -> dict:
     values = [v for r in rows if (v := free_mb(r)) is not None]
     thrashing = sum(1 for r in rows
                     if isinstance(r, dict) and r.get("state") == "thrashing")
-    latest = free_mb(rows[-1]) if rows else None
-    if not values:
-        return {"count": len(rows), "direction": "unknown",
-                "min_free_mb": None, "max_free_mb": None,
-                "latest_free_mb": None, "thrashing_samples": thrashing}
-
-    third = max(1, len(values) // 3)
-    head = sum(values[:third]) / third
-    tail = sum(values[-third:]) / third
-    delta = tail - head
-    # 10% of the starting level, floored at 128 MB, so ordinary jitter on a
-    # quiet GPU doesn't read as a trend.
-    threshold = max(128.0, abs(head) * 0.10)
-    if delta <= -threshold:
-        direction = "falling"
-    elif delta >= threshold:
-        direction = "rising"
-    else:
-        direction = "flat"
+    direction = "unknown"
+    if values:
+        third = max(1, len(values) // 3)
+        head = sum(values[:third]) / third
+        delta = sum(values[-third:]) / third - head
+        # 10% of the starting level, floored at 128 MB, so ordinary jitter on a
+        # quiet GPU doesn't read as a trend.
+        threshold = max(128.0, abs(head) * 0.10)
+        direction = ("falling" if delta <= -threshold else
+                     "rising" if delta >= threshold else "flat")
 
     return {
         "count": len(rows),
         "direction": direction,
-        "min_free_mb": min(values),
-        "max_free_mb": max(values),
-        "latest_free_mb": latest,
+        "min_free_mb": min(values, default=None),
+        "max_free_mb": max(values, default=None),
+        "latest_free_mb": free_mb(rows[-1]) if rows else None,
         "thrashing_samples": thrashing,
     }
