@@ -48,12 +48,12 @@ def _full_name(comm: str, args: str) -> str:
     return program if len(comm) == _COMM_CHARS and program.startswith(comm) else comm
 
 
-def posix_name_reader(pids, timeout: int = 5) -> dict:
+def posix_name_reader(pids) -> dict:
     """``{pid: {"name","cmdline"}}`` via ``ps`` for the given pids (POSIX)."""
     wanted = set(pids)
     if not wanted:
         return {}
-    stdout = run_capture(["ps", "-eo", "pid,comm,args"], timeout)
+    stdout = run_capture(["ps", "-eo", "pid,comm,args"], timeout=5)
     if stdout is None:
         return {}
     names = {}
@@ -131,11 +131,10 @@ def observe_processes(
     device = nvml_observation.device
     coverage = {**(nvml_observation.coverage or {}), "non_local_memory": False}
     if not nvml_observation.known:
-        return Observation(
-            None, source, observed_at=nvml_observation.observed_at,
-            error=nvml_observation.error or "NVML process telemetry unavailable",
-            scope=scope, device=device, coverage=coverage,
-        )
+        return Observation.unavailable(
+            source, nvml_observation.error or "NVML process telemetry unavailable",
+            observed_at=nvml_observation.observed_at, scope=scope, device=device,
+            coverage=coverage)
     usage = (non_local.observe(device) if non_local is not None
              else Observation.unavailable("wddm:pdh", _NO_NON_LOCAL_READER))
     measured = usage.data if usage.known else None

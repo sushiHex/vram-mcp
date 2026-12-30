@@ -111,8 +111,6 @@ def _digest_to_tags(manifests_root: Path) -> dict[str, set[str]]:
     """
     mapping: dict[str, set[str]] = {}
     try:
-        if not manifests_root.is_dir():
-            return {}
         # The layout is exactly four levels deep, so only that depth is walked.
         for manifest_path in manifests_root.glob("*/*/*/*"):
             if not manifest_path.is_file():

@@ -34,12 +34,10 @@ def _forbidden(*_args, **_kwargs):
 @pytest.fixture
 def isolated_runtime(monkeypatch, tmp_path):
     """Bind server-owned claims and audit calls to this test's temp directory."""
-    claim_path = tmp_path / "claims.json"
     event_path = tmp_path / "events.jsonl"
     baseline_path = tmp_path / "last_seen.json"
     sample_path = tmp_path / "last_sample.json"
 
-    monkeypatch.setattr(claims, "_DEFAULT_PATH", claim_path)
     monkeypatch.setattr(server, "_AUDIT_ON", True)
 
     original_log = audit.log_action
@@ -74,7 +72,7 @@ def isolated_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(requests.Session, "request", _forbidden)
 
     return {
-        "claims": claim_path,
+        "claims": claims._DEFAULT_PATH,
         "events": event_path,
         "baseline": baseline_path,
         "sample": sample_path,

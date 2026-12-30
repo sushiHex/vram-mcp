@@ -4,7 +4,7 @@ import json
 
 import requests
 
-from vram_mcp import claims, winproc
+from vram_mcp import claims, wddm, winproc
 from vram_mcp.observations import Observation, gpu_scope
 
 
@@ -33,6 +33,12 @@ def procs_fn(rows, total_mb=None):
                                coverage={"compute_processes": True, "graphics_processes": True,
                                          "non_local_memory": True},
                                totals={"non_local_mb": total_mb})
+
+
+def paging_fn(*percents):
+    """A paging collector whose window holds ``percents`` (quiet by default)."""
+    window = wddm.Paging(tuple((1.0, p) for p in (percents or (0.0,) * 10)))
+    return lambda device=None: Observation(window, "wddm:pdh", scope=gpu_scope(0))
 
 
 class FakeResponse:

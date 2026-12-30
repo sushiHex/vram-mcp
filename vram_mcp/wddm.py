@@ -189,33 +189,35 @@ class PagingMonitor:
     they cover :data:`PAGING_SECONDS`, which happens after startup and after
     a gap. A gap is any reading that failed, or an interval longer than three:
     a sleeping machine, or a stalled collector, must not join two windows.
+
+    The counters cover every adapter, and a reading keeps them all. Only NVML
+    knows which one is the GPU, and loading it costs an idle server about 20 MB,
+    so that waits for a call, which brings the address with its process reading.
     """
 
     source = "wddm:pdh"
 
     def __init__(self, index: int, *,
-                 bus_id_fn: Optional[Callable[[], Optional[str]]] = None,
                  adapters_fn: Optional[Callable[[], list]] = None,
                  counters: Optional["CounterReader"] = None,
                  clock: Callable[[], float] = time.monotonic,
                  interval: float = 1.0) -> None:
         self.index = index
-        self._bus_id_fn = bus_id_fn or (lambda: _nvml.pci_bus_id(index))
         self._adapters_fn = adapters_fn or wddm_adapters
         self._counters = counters or CounterReader((_ENGINES,))
         self._clock = clock
         self._interval = interval
         self._changed = threading.Condition()
-        self._intervals: deque[tuple[float, float, float]] = deque()  # end, seconds, %
-        self._previous: Optional[tuple[float, dict[str, int]]] = None
+        # When each reading was taken, and its counters or why it failed.
+        self._readings: deque[tuple[float, dict[str, list[Sample]] | str]] = deque()
         self._bus_id: Optional[str] = None
-        self._error: Optional[str] = None
-        self._sampled_at: Optional[float] = None
+        self._started_at = clock()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
         with self._changed:
             if self._thread is None:
+                self._started_at = self._clock()
                 self._thread = threading.Thread(target=self._run, daemon=True,
                                                 name="vram-mcp-paging")
                 self._thread.start()
@@ -226,54 +228,77 @@ class PagingMonitor:
             time.sleep(self._interval)
 
     def sample(self) -> None:
-        """Take one reading; the interval since the previous one joins the window."""
+        """Take one reading of every adapter's engines."""
         try:
-            if self._bus_id is None:
-                self._bus_id = self._bus_id_fn()
-            luid = _luid_at(self._bus_id, self._adapters_fn)
-            ticks = system_engine_ticks(self._counters.read(), luid)
-            error = None
+            reading = self._counters.read()
         except Exception as exc:    # anything else would end the thread unseen
-            ticks, error = None, str(exc) or type(exc).__name__
+            reading = str(exc) or type(exc).__name__
         now = self._clock()
         with self._changed:
-            self._sampled_at = now
-            self._error = error
-            previous, self._previous = self._previous, (now, ticks) if ticks else None
-            if ticks is None or previous is None or now - previous[0] > 3 * self._interval:
-                self._intervals.clear()     # a gap must not join two windows
+            self._readings.append((now, reading))
+            # The first interval in the window starts at a reading before it.
+            while len(self._readings) > 1 and self._readings[1][0] <= now - PAGING_WINDOW_SECONDS:
+                self._readings.popleft()
+            self._changed.notify_all()
+
+    def _overdue(self) -> bool:
+        """Whether the next reading should have come: three intervals after the
+        last one, with longer for the first."""
+        last = self._readings[-1][0] if self._readings else self._started_at + PAGING_SECONDS
+        return self._clock() - last > 3 * self._interval
+
+    def _window(self, luid: int) -> tuple[Paging, Optional[str]]:
+        """Adapter ``luid``'s intervals in the window ending now, clipped to it,
+        and why its latest reading failed, if it did."""
+        start = self._clock() - PAGING_WINDOW_SECONDS
+        intervals: list[tuple[float, float]] = []
+        previous = error = None
+        for at, reading in self._readings:
+            ticks = error = None
+            if isinstance(reading, str):
+                error = reading
             else:
+                try:
+                    ticks = system_engine_ticks(reading, luid)
+                except Exception as exc:    # one bad reading is a gap, not a failed call
+                    error = str(exc) or type(exc).__name__
+            if ticks is None or previous is None or at - previous[0] > 3 * self._interval:
+                intervals.clear()       # a gap must not join two windows
+            elif at > start:
                 then, before = previous
                 # Engines that appear, vanish, or restart count from now on.
                 busy = sum(value - before[key] for key, value in ticks.items()
                            if before.get(key, value + 1) <= value)
-                self._intervals.append(
-                    (now, now - then, 100 * busy / _TICKS_PER_SECOND / (now - then)))
-                while self._intervals[0][0] <= now - PAGING_WINDOW_SECONDS:
-                    self._intervals.popleft()
-            self._changed.notify_all()
+                intervals.append((at - max(then, start),
+                                  100 * busy / _TICKS_PER_SECOND / (at - then)))
+            previous = None if ticks is None else (at, ticks)
+        return Paging(tuple(intervals)), error
 
-    def _window(self) -> Paging:
-        """The intervals inside the window ending now, clipped to it."""
-        start = self._clock() - PAGING_WINDOW_SECONDS
-        return Paging(tuple((min(seconds, end - start), percent)
-                            for end, seconds, percent in self._intervals if end > start))
-
-    def observe(self) -> Observation[Paging]:
-        """The recent window. A sampler just started is waited for, briefly."""
+    def observe(self, bus_id: Optional[str]) -> Observation[Paging]:
+        """The recent window on the adapter at ``bus_id``, NVML's PCI address for
+        the GPU. A sampler that is filling its window is waited for, briefly; one
+        whose next reading is overdue is not."""
         scope = gpu_scope(self.index)
         deadline = time.monotonic() + PAGING_SECONDS + 3 * self._interval
+        # The GPU stays at its address, so one NVML gave earlier still serves
+        # while the driver is too busy to repeat it.
+        address = self._bus_id = bus_id or self._bus_id
+        try:
+            luid = _nvml.bounded("adapter", lambda: _luid_at(address, self._adapters_fn))
+        except Exception as exc:
+            return Observation.unavailable(self.source, str(exc) or type(exc).__name__,
+                                           scope=scope)
         with self._changed:
-            while (self._thread is not None and self._error is None
-                   and self._window().seconds < PAGING_SECONDS
-                   and time.monotonic() < deadline):
+            window, error = self._window(luid)
+            while (self._thread is not None and error is None and window.seconds < PAGING_SECONDS
+                   and not self._overdue() and time.monotonic() < deadline):
                 self._changed.wait(self._interval)
-            window = self._window()
-            if self._sampled_at is None:
+                window, error = self._window(luid)
+            if not self._readings:
                 error = "the paging sampler is not running"
-            elif self._error is not None:
-                error = self._error
-            elif self._clock() - self._sampled_at > 3 * self._interval:
+            elif error is not None:
+                pass
+            elif self._overdue():
                 error = "the paging sampler stopped"
             elif window.seconds < PAGING_SECONDS:
                 error = (f"paging history is still being collected "

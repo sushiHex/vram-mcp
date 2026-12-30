@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import re
 import time
+from functools import cached_property
 from typing import Optional
-
-import requests
 
 from ._util import bytes_to_mb, iso, utc_now
 from .observations import Observation
@@ -34,12 +33,13 @@ class OllamaClient:
     def __init__(
         self,
         base_url: str = DEFAULT_BASE_URL,
-        session: Optional[requests.Session] = None,
+        session=None,
         timeout: int = 10,
         residency_timeout: int = DEFAULT_RESIDENCY_TIMEOUT,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.session = session or requests.Session()
+        if session is not None:
+            self.session = session
         # Windows retries a refused connection for 2 s, so a status call would
         # wait that long whenever Ollama is not running. Loopback answers at once.
         self.connect_timeout = (min(timeout, _LOOPBACK_CONNECT_SECONDS)
@@ -51,6 +51,13 @@ class OllamaClient:
         # timeout gets a lease that outlasts it (claims.begin_operation). Connecting
         # keeps the short timeout: an unreachable Ollama should fail fast.
         self.residency_timeout = residency_timeout
+
+    @cached_property
+    def session(self):
+        """A ``requests.Session``, imported on first use: many servers never call
+        Ollama, and loading ``requests`` costs each ~80 ms and 4 MB."""
+        import requests
+        return requests.Session()
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"
@@ -64,6 +71,7 @@ class OllamaClient:
         and undecodable body all collapse to ``None``) instead of each method
         inventing its own idea of "Ollama is down".
         """
+        import requests         # on first use: see ``session``
         timeout = (self.connect_timeout, self.timeout)
         try:
             if body is None:
@@ -139,6 +147,7 @@ class OllamaClient:
         the read timeout for this request. A read timeout is reported as
         ``reason="load_timeout"``, distinct from any other interruption.
         """
+        import requests         # on first use: see ``session``
         model = canonical_model(model)
         read_timeout = self.residency_timeout if timeout is None else timeout
         acknowledged = False

@@ -25,24 +25,14 @@ def _raise(exc):
     return run
 
 
-def test_observe_gpu_parses_csv():
-    assert gpu._observe_smi(0, _smi(FAKE_CSV)).data == [
-        {
-            "index": 0,
-            "uuid": "GPU-4090",
-            "name": "NVIDIA GeForce RTX 4090",
-            "total_mb": 24564,
-            "used_mb": 24000,
-            "free_mb": 564,
-        },
-    ]
-
-
-def test_observe_gpu_selects_requested_device_only():
-    assert gpu._observe_smi(1, _smi(FAKE_CSV)).data == [{
-        "index": 1, "uuid": "GPU-3060", "name": "NVIDIA GeForce RTX 3060",
-        "total_mb": 12288, "used_mb": 2048, "free_mb": 10240,
-    }]
+@pytest.mark.parametrize("row", [
+    {"index": 0, "uuid": "GPU-4090", "name": "NVIDIA GeForce RTX 4090",
+     "total_mb": 24564, "used_mb": 24000, "free_mb": 564},
+    {"index": 1, "uuid": "GPU-3060", "name": "NVIDIA GeForce RTX 3060",
+     "total_mb": 12288, "used_mb": 2048, "free_mb": 10240},
+], ids=["first", "second"])
+def test_observe_gpu_parses_only_the_selected_row(row):
+    assert gpu._observe_smi(row["index"], _smi(FAKE_CSV)).data == [row]
 
 
 def test_device_one_free_memory_cannot_hide_device_zero_pressure():

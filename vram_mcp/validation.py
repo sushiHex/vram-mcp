@@ -32,27 +32,24 @@ def nonblank_text(value, name: str) -> str:
     return value.strip()
 
 
-def positive_gb(value) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"gb must be a positive finite number, got {value!r}")
+def _number(value) -> float:
+    """``value`` as a float; NaN, which passes no range check, if it isn't one."""
     try:
-        value = float(value)
+        return math.nan if isinstance(value, bool) else float(value)
     except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
+def positive_gb(value) -> float:
+    number = _number(value)
+    if not 0 < number <= sys.maxsize / 1024:
         raise ValueError(f"gb must be a positive finite number, got {value!r}")
-    if (not math.isfinite(value) or value <= 0
-            or value > sys.maxsize / 1024):
-        raise ValueError(f"gb must be a positive finite number, got {value!r}")
-    return value
+    return number
 
 
 def positive_ttl_seconds(value) -> int:
     """Validate a TTL that survives the ledger's whole-second ISO format."""
-    if isinstance(value, bool):
-        raise ValueError("ttl_seconds must be a positive whole number of seconds")
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("ttl_seconds must be a positive whole number of seconds")
-    if not math.isfinite(number) or number <= 0 or not number.is_integer():
+    number = _number(value)
+    if not (0 < number < math.inf and number.is_integer()):
         raise ValueError("ttl_seconds must be a positive whole number of seconds")
     return int(number)

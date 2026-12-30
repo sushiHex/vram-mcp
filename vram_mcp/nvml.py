@@ -122,15 +122,6 @@ def _pci_bus_id(nvml, handle) -> Optional[str]:
         return None
 
 
-def pci_bus_id(device_index: int = 0, *, nvml=None) -> Optional[str]:
-    """The device's PCI bus ID, or ``None`` if NVML can't say."""
-    try:
-        with session(nvml) as nvml:
-            return _pci_bus_id(nvml, nvml.nvmlDeviceGetHandleByIndex(device_index))
-    except Exception:
-        return None
-
-
 def observe_processes(
     index: int = 0, *, nvml=None,
 ) -> Observation[list[dict]]:
@@ -148,9 +139,10 @@ def observe_processes(
     device lookup, or query failures. Compute and graphics process queries are
     independent; either supported query is enough for a known observation.
     """
-    def unavailable(error: str) -> Observation:
-        return Observation.unavailable("nvml", error, scope=gpu_scope(index), coverage={
-            "compute_processes": False, "graphics_processes": False})
+    def unavailable(error: str, device: Optional[str] = None) -> Observation:
+        return Observation.unavailable(
+            "nvml", error, scope=gpu_scope(index), device=device,
+            coverage={"compute_processes": False, "graphics_processes": False})
 
     def read() -> Observation:
         coverage: dict[str, bool] = {}
@@ -158,6 +150,7 @@ def observe_processes(
         rows: dict[int, dict] = {}
         with session(nvml) as lib:
             handle = lib.nvmlDeviceGetHandleByIndex(index)
+            device = _pci_bus_id(lib, handle)   # paging needs it even if the queries fail
             for kind, name in (("compute", "nvmlDeviceGetComputeRunningProcesses_v3"),
                                ("graphics", "nvmlDeviceGetGraphicsRunningProcesses_v3")):
                 try:
@@ -174,9 +167,9 @@ def observe_processes(
                     elif row["size_mb"] is None:
                         row["size_mb"] = size_mb
             if not any(coverage.values()):
-                return unavailable(f"NVML process queries failed ({'; '.join(errors)})")
+                return unavailable(f"NVML process queries failed ({'; '.join(errors)})", device)
             return Observation(list(rows.values()), "nvml", scope=gpu_scope(index),
-                               device=_pci_bus_id(lib, handle), coverage=coverage)
+                               device=device, coverage=coverage)
 
     try:
         return bounded("processes", read)

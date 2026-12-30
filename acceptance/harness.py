@@ -39,9 +39,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from vram_mcp import __version__, claims, wddm
-from vram_mcp._util import bytes_to_mb, run_capture
+from vram_mcp._util import run_capture
 from vram_mcp.models import canonical_model
 from vram_mcp.observations import gpu_scope
+from vram_mcp.ollama import DEFAULT_BASE_URL, OllamaClient
 
 KEEP_ALIVE = "2m"       # an interrupted run's model still leaves VRAM on its own
 CLAIM_TTL_SECONDS = 5
@@ -486,7 +487,10 @@ def refuse_to_touch(args: argparse.Namespace, run: Run,
         return (f"Ollama is not idle ({len(status['loaded'])} model(s) resident); loading "
                 "the test model could make Ollama evict one"), None
     target = canonical_model(args.model)
-    size_mb = installed_size_mb(args.ollama, target)
+    sizes = OllamaClient(args.ollama).observe_tags()
+    if not sizes.known:
+        return f"the installed models are unknown: {sizes.error}", None
+    size_mb = sizes.data.get(target)
     if size_mb is None:
         return f"{target} is not installed", None
     if not MIN_MODEL_MB <= size_mb < status["free_mb"]:
@@ -500,15 +504,6 @@ def refuse_to_touch(args: argparse.Namespace, run: Run,
                 f"{len(live_operations)} operation record(s); run when no session is "
                 "coordinating"), None
     return None, size_mb
-
-
-def installed_size_mb(ollama: str, model: str) -> int | None:
-    # Not observe_tags: its mapping keeps the LAST of two tags that name one
-    # model, where the first match is the one Ollama lists for it.
-    for row in requests.get(f"{ollama}/api/tags", timeout=10).json()["models"]:
-        if canonical_model(row["name"]) == canonical_model(model):
-            return bytes_to_mb(row["size"])
-    return None
 
 
 def environment(ollama: str, gpu: int, status: dict) -> dict:
@@ -619,7 +614,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.model and (args.ollama is None or args.gpu is None):
         parser.error("--model mutates Ollama, so --ollama and --gpu must be given explicitly")
-    args.ollama = args.ollama or "http://127.0.0.1:11434"
+    args.ollama = args.ollama or DEFAULT_BASE_URL
     args.gpu = 0 if args.gpu is None else args.gpu
     return args
 

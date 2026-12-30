@@ -22,8 +22,7 @@ from vram_mcp.observations import gpu_scope
 
 
 @pytest.fixture(autouse=True)
-def isolated_runtime(monkeypatch, tmp_path):
-    monkeypatch.setattr(server._claims, "_DEFAULT_PATH", tmp_path / "claims.json")
+def isolated_runtime(monkeypatch):
     monkeypatch.setattr(server._audit, "log_action", lambda **kwargs: None)
     monkeypatch.setattr(server, "_EVICTION_SETTLE_SECONDS", 0)
 

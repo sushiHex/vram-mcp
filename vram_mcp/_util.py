@@ -234,13 +234,12 @@ def load_json(path: Path, default_factory, is_valid):
         return default_factory()
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
+        if is_valid(doc):
+            return doc
     except (OSError, ValueError):
-        _quarantine(path)
-        return default_factory()
-    if not is_valid(doc):
-        _quarantine(path)
-        return default_factory()
-    return doc
+        pass
+    _quarantine(path)
+    return default_factory()
 
 
 def _replace(tmp: Path, path: Path) -> None:

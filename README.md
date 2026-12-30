@@ -5,9 +5,10 @@ Give your AI agents a shared view of GPU memory. Through
 make room for [Ollama](https://ollama.com) models, and see which sessions are
 already relying on them.
 
-Each client session runs its own server, of about 100 MB. Sessions under the
-same OS user share claims, reservations, pending-operation records, and an
-audit log, kept in `~/.cache/vram-mcp` by default. Capacity and process
+Each client session runs its own server: about 65 MB while idle on Windows, and
+90 MB once it has read the GPU. Sessions under the same OS user share claims,
+reservations, pending-operation records, and an audit log, kept in
+`~/.cache/vram-mcp` by default. Capacity and process
 readings apply to one configured GPU. Claimed or recently busy models are
 protected from eviction by default.
 
