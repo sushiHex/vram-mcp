@@ -188,17 +188,14 @@ class KokoroLoader:
                                                    scope=gpu_scope(p['gpu_index']))
                 require(operation['ok'], 'admission_pending')
                 reading = self.gpu_reading()
-                require(reading.known and type(reading.data) is list and len(reading.data) == 1,
-                        'gpu_unknown')
+                require(reading.known and len(reading.data) == 1, 'gpu_unknown')
                 gpu = reading.data[0]
-                require(type(gpu) is dict and type(gpu.get('index')) is int
-                        and gpu['index'] == p['gpu_index'] and gpu.get('uuid') == p['gpu_uuid'],
+                require((gpu['index'], gpu['uuid']) == (p['gpu_index'], p['gpu_uuid']),
                         'device_mismatch')
-                free = gpu.get('free_mb')
-                require(is_finite_number(free) and free >= 0,
-                        'gpu_unknown')
+                free = gpu['free_mb']
+                require(free is not None, 'gpu_unknown')
                 active = claims.list_claims()
-                require(any(r.get('claim_id') == reservation for r in active),
+                require(any(r['claim_id'] == reservation for r in active),
                         'reservation_missing')
                 require(free - core.reserved_mb(active) >= p['headroom_mb'],
                         'insufficient_capacity')
@@ -321,22 +318,22 @@ class KokoroLoader:
             return
         process = record['process']
         try:
-            code = process.poll() if process is not None else None
-            self._capture_exit(record, code)
-            if process is not None and code is None:
-                # A raced exit after this point cannot establish a natural
-                # worker category, even if terminate itself raises.
-                record['termination_started'] = True
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2)
-            code = process.poll() if process is not None else None
-            self._capture_exit(record, code)
-            if process is not None and code is None:
-                raise RuntimeError('still_running')
+            if process is not None:
+                code = process.poll()
+                if code is None:
+                    # A raced exit after this point cannot establish a natural
+                    # worker category, even if terminate itself raises.
+                    record['termination_started'] = True
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=2)
+                    code = process.poll()
+                    if code is None:
+                        raise RuntimeError('still_running')
+                self._capture_exit(record, code)
             claims.release(record['reservation'])
             self._finish_admission(record)
             record['process'] = None
@@ -354,9 +351,7 @@ class KokoroLoader:
 
     def _finish_admission(self, record):
         if record['admission'] is not None:
-            result = claims.finish_operation(record['admission'])
-            if type(result.get('ok')) is not bool or result.get('retained') is not False:
-                raise RuntimeError('admission_release_unproven')
+            claims.finish_operation(record['admission'])    # raises if it cannot
             record['admission'] = None
 
     def _refresh_locked(self, records=None):

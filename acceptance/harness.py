@@ -32,7 +32,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
-from urllib.parse import urlparse
 
 import requests
 from mcp import ClientSession, StdioServerParameters
@@ -42,7 +41,7 @@ from vram_mcp import __version__, claims, wddm
 from vram_mcp._util import run_capture
 from vram_mcp.models import canonical_model
 from vram_mcp.observations import gpu_scope
-from vram_mcp.ollama import DEFAULT_BASE_URL, OllamaClient
+from vram_mcp.ollama import DEFAULT_BASE_URL, OllamaClient, is_loopback
 
 KEEP_ALIVE = "2m"       # an interrupted run's model still leaves VRAM on its own
 CLAIM_TTL_SECONDS = 5
@@ -50,7 +49,6 @@ MIN_MODEL_MB = 64       # reservation rounding must never leave room for the mod
 EXPECTED_TOOLS = {"advise", "claim", "ensure_free", "history", "kokoro_status", "list_claims",
                   "list_loaded", "load_kokoro", "release", "renew", "reserve", "stop_kokoro",
                   "trend", "unload", "vram_status", "warm"}
-LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 # ── sessions ─────────────────────────────────────────────────────────────────
@@ -479,7 +477,7 @@ def refuse_to_touch(args: argparse.Namespace, run: Run,
     installed size when they may."""
     if run.failed:
         return "a read-only check failed", None
-    if urlparse(args.ollama).hostname not in LOOPBACK:
+    if not is_loopback(args.ollama):
         return "--ollama is not local, so its GPU cannot be the one measured here", None
     if status["loaded"] is None:
         return "Ollama residency is unknown", None

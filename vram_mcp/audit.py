@@ -75,7 +75,7 @@ def _append_events(path: Path, events: list[dict], cap: int) -> None:
 def log_action(*, action: str, target: str, kind: str, actor: str = "unknown",
                force: bool = False, outcome: str = "succeeded", detail: str = "",
                scope: str | None = None, fields: dict | None = None,
-               now_fn=_default_now, path: Path = DEFAULT_EVENTS_PATH,
+               now_fn=_default_now, path: Path | None = None,
                cap: int = DEFAULT_EVENT_CAP) -> None:
     """Append one ``type="action"`` event. Best-effort — never raises.
 
@@ -93,7 +93,7 @@ def log_action(*, action: str, target: str, kind: str, actor: str = "unknown",
                       "outcome": _normalized_outcome(outcome), "detail": detail})
         if scope is not None:
             event["scope"] = scope
-        _append_events(path, [event], cap)
+        _append_events(path or DEFAULT_EVENTS_PATH, [event], cap)
     except Exception:
         pass  # the audit may never break a tool call
 
@@ -101,7 +101,7 @@ def log_action(*, action: str, target: str, kind: str, actor: str = "unknown",
 def read_events(*, model: str | None = None, type: str | None = None,
                 limit: int | None = 50, since: str | None = None,
                 scope: str | None = None, oldest_first: bool = False,
-                path: Path = DEFAULT_EVENTS_PATH) -> list[dict]:
+                path: Path | None = None) -> list[dict]:
     """Recent events, newest-first unless ``oldest_first``, optionally
     filtered by their fields. ``limit=None`` returns every match.
 
@@ -119,7 +119,8 @@ def read_events(*, model: str | None = None, type: str | None = None,
                      or isinstance(r.get("ts"), str) and r["ts"] >= since)
                 and (scope is None or r.get("scope") == scope))
 
-    rows = list(islice(filter(wanted, iter_jsonl_newest_first(path)), limit))
+    events = iter_jsonl_newest_first(path or DEFAULT_EVENTS_PATH)
+    rows = list(islice(filter(wanted, events), limit))
     if oldest_first:
         rows.reverse()
     return rows
@@ -217,58 +218,48 @@ def _normalize_holder_map(holders) -> dict:
     return normalized
 
 
-def detect_and_log(current_holders: list[dict], *, kind: str, scope: str, observed_at: str,
-                   last_seen_path: Path = DEFAULT_LAST_SEEN_PATH,
-                   log_path: Path = DEFAULT_EVENTS_PATH, now_fn=_default_now,
-                   cap: int = DEFAULT_EVENT_CAP) -> list[dict]:
-    """Diff one successful reading of ``kind`` holders against the last-seen
-    baseline of its ``scope``, and replace that kind's part of the baseline.
+def detect_and_log(current_holders: list[dict], *, scope: str, observed_at: str,
+                   last_seen_path: Path | None = None, log_path: Path | None = None,
+                   now_fn=_default_now, cap: int = DEFAULT_EVENT_CAP) -> list[dict]:
+    """Diff one successful reading of the holders in ``scope`` against its
+    last-seen baseline, and replace that baseline. A scope is one source, an
+    Ollama endpoint or a GPU's processes, so a reading covers all of it.
 
     A reading older than the baseline is ignored. Returns emitted events and
     never raises out to the caller.
     """
+    last_seen_path = last_seen_path or DEFAULT_LAST_SEEN_PATH
+    log_path = log_path or DEFAULT_EVENTS_PATH
     emitted: list[dict] = []
     try:
         with locked(last_seen_path):
             now = now_fn()
             source_time = parse_iso(observed_at)
             state = load_json(last_seen_path, lambda: {"holders": {}}, _is_baseline)
-            domain = _scope_slot(state, scope)
-            if not _is_baseline(domain):
-                domain.clear()
-                domain.update(holders={}, observed_at={}, initialized_kinds=[])
-            times = domain.get("observed_at")
-            if not isinstance(times, dict):
-                times = {}
-            try:
-                last = parse_iso(times.get(kind))
-                if source_time < last.replace(tzinfo=last.tzinfo or timezone.utc):
-                    return []
-            except (TypeError, ValueError):
-                pass    # no usable time to compare with
-            initialized = domain.get("initialized_kinds")
-            if not isinstance(initialized, list):
-                # A baseline without this field recorded both kinds.
-                initialized = _HOLDER_KINDS
-
-            stored = _normalize_holder_map(domain["holders"].values())
-            old = {key: h for key, h in stored.items() if h["kind"] == kind}
+            baseline = _scope_slot(state, scope)
             new = _normalize_holder_map(current_holders)
-            emitted += [_disappeared_event(h, now, log_path, scope)
-                        for key, h in old.items() if key not in new]
-            # A kind's first reading has nothing to compare with: it sets the
+            # A scope's first reading has nothing to compare with: it sets the
             # baseline without reporting every holder as newly appeared.
-            if kind in initialized:
+            if _is_baseline(baseline):
+                try:
+                    last = parse_iso(max(baseline["observed_at"].values()))
+                    if source_time < last.replace(tzinfo=last.tzinfo or timezone.utc):
+                        return []
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    pass    # no usable time to compare with
+                old = _normalize_holder_map(baseline["holders"].values())
+                emitted += [_disappeared_event(h, now, log_path, scope)
+                            for key, h in old.items() if key not in new]
                 emitted += [_holder_event("appeared", h, now, scope, detail="now holding VRAM")
                             for key, h in new.items() if key not in old]
 
             # Baseline is saved BEFORE we release the last_seen lock, so a
             # concurrent session already sees the holder gone and won't re-log it.
-            domain["holders"] = {
-                **{key: h for key, h in stored.items() if h["kind"] != kind}, **new}
-            # Source precision, so near-concurrent reads order correctly.
-            domain["observed_at"] = {**times, kind: iso(source_time, "microseconds")}
-            domain["initialized_kinds"] = sorted(_HOLDER_KINDS & {*initialized, kind})
+            baseline.clear()
+            # Source precision, so near-concurrent reads order correctly. One time
+            # for each kind, as earlier versions sharing this file look for theirs.
+            baseline.update(holders=new, observed_at=dict.fromkeys(
+                sorted(_HOLDER_KINDS), iso(source_time, "microseconds")))
             save_json_atomic(last_seen_path, state)
         if emitted:     # outside the last_seen lock, so the two never nest
             _append_events(log_path, emitted, cap)
@@ -278,8 +269,7 @@ def detect_and_log(current_holders: list[dict], *, kind: str, scope: str, observ
 
 
 def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_SECONDS,
-                     state_path: Path = DEFAULT_SAMPLE_PATH,
-                     log_path: Path = DEFAULT_EVENTS_PATH,
+                     state_path: Path | None = None, log_path: Path | None = None,
                      now_fn=_default_now, cap: int = DEFAULT_EVENT_CAP) -> bool:
     """Append one ``type="sample"`` event, at most once per ``interval_seconds``
     for each scope (the sample's own ``scope`` key) across all sessions.
@@ -292,6 +282,7 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
 
     Returns True if a sample was written. Best-effort — never raises.
     """
+    state_path = state_path or DEFAULT_SAMPLE_PATH
     try:
         now = now_fn()
         with locked(state_path):
@@ -308,7 +299,8 @@ def maybe_log_sample(sample: dict, *, interval_seconds: float = SAMPLE_INTERVAL_
                     pass  # unparsable timestamp -> treat as never sampled
             sample_state["ts"] = iso(now)
             save_json_atomic(state_path, state)
-        _append_events(log_path, [{**sample, "ts": iso(now), "type": "sample"}], cap)
+        _append_events(log_path or DEFAULT_EVENTS_PATH,
+                       [{**sample, "ts": iso(now), "type": "sample"}], cap)
     except Exception:
         return False
     return True

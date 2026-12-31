@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from _fakes import FakeResidencyBackend, FakeResponse, gpu_fn, paging_fn, procs_fn
+from _fakes import (
+    LLAMA_INFO, FakeResidencyBackend, FakeResponse, forbid_collectors, gpu_fn, paging_fn, procs_fn,
+)
 from vram_mcp import core, server
 from vram_mcp.observations import Observation, gpu_scope
 
@@ -20,18 +22,8 @@ _REAL_COMBINED_STATUS = core.combined_status
 
 @pytest.fixture(autouse=True)
 def isolated_runtime(monkeypatch):
-    import requests
     monkeypatch.setattr(server._audit, "log_action", lambda **kwargs: None)
-    def forbidden(*args, **kwargs):
-        raise AssertionError("Tests must inject network and GPU collectors")
-    monkeypatch.setattr(requests.Session, "request", forbidden)
-    monkeypatch.setattr(server, "_gpu_reading", forbidden)
-    monkeypatch.setattr(server, "_procinfo_table", forbidden)
-    # The ledger is isolated above, so only the real process and NVML
-    # collectors behind a correlating snapshot need forbidding.
-    monkeypatch.setattr(server, "runner_pid_map", forbidden)
-    monkeypatch.setattr(server._nvml, "nvml_busy_map", forbidden)
-
+    forbid_collectors(monkeypatch)
 
 
 @pytest.fixture
@@ -342,8 +334,7 @@ def _sizes(monkeypatch, sizes):
 def warm_env(monkeypatch):
     """A GPU with 20 GB free and one 8 GB reservation held by another session."""
     _device(monkeypatch, 20000)
-    monkeypatch.setattr(server, "_active_claims", lambda: [
-        {"kind": "reservation", "gb": 8, "owner": "trainer", "purpose": "sd"}])
+    server._claims.reserve(8, "trainer", "sd")
     monkeypatch.setattr(server._ollama, "change_residency", lambda model, keep_alive, **kwargs: {
         "ok": True, "outcome": "succeeded", "detail": "Residency verified"})
     return monkeypatch
@@ -392,19 +383,12 @@ def _show(info):
     return lambda model: Observation(info, "ollama:/api/show")
 
 
-_KV_INFO = {
-    "general.architecture": "llama", "llama.block_count": 32,
-    "llama.attention.head_count_kv": 8, "llama.attention.key_length": 128,
-    "llama.attention.value_length": 128,
-}
-
-
 def test_warm_counts_the_requested_context_in_admission(warm_env):
     """#44: a 4 GB model fits the 11.8 GB headroom left by an 8 GB
     reservation, but not with the 8 GB KV cache a 64K context adds."""
     calls = _record_residency(warm_env)
     _sizes(warm_env, {"m:latest": 4000})
-    warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
+    warm_env.setattr(server._ollama, "observe_show", _show(LLAMA_INFO), raising=False)
 
     small = server._warm_impl("m", "5m", "tester", False)
     assert small["reason"] == "fits" and small["kv_cache_mb"] is None
@@ -424,7 +408,7 @@ def test_warm_forwards_num_ctx_and_reports_the_estimate_as_unverified(warm_env):
     calls = _record_residency(warm_env)
     warm_env.setattr(server, "_active_claims", lambda: [])
     _sizes(warm_env, {"m:latest": 4000})
-    warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
+    warm_env.setattr(server._ollama, "observe_show", _show(LLAMA_INFO), raising=False)
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=8192)
     assert result["ok"] is True
     assert calls[0]["num_ctx"] == 8192
@@ -458,7 +442,7 @@ def test_warm_resident_at_another_context_is_a_new_load(warm_env, context_length
         row["context_length"] = context_length
     _device(warm_env, 20000, [row])
     _sizes(warm_env, {"m:latest": 4000})
-    warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
+    warm_env.setattr(server._ollama, "observe_show", _show(LLAMA_INFO), raising=False)
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=65536)
     assert result["reason"] == "insufficient_headroom"
 
@@ -527,7 +511,7 @@ def strict_env(warm_env):
     _device(warm_env, 10000)
     warm_env.setattr(server, "_active_claims", lambda: [])
     _sizes(warm_env, {"m:latest": 4000})
-    warm_env.setattr(server._ollama, "observe_show", _show(_KV_INFO), raising=False)
+    warm_env.setattr(server._ollama, "observe_show", _show(LLAMA_INFO), raising=False)
     warm_env.setattr(server, "_FIT_MARGIN_MB", 1024)
     return warm_env
 
@@ -609,7 +593,7 @@ def test_the_resident_context_reaches_warm_admission_from_ollama(
                             "size_vram": 4000 * 1024 ** 2, "expires_at": None,
                             "context_length": ps_context}]},
         "/tags": {"models": [{"name": "m:latest", "size": 4000 * 1024 ** 2}]},
-        "/show": {"model_info": _KV_INFO},
+        "/show": {"model_info": LLAMA_INFO},
     }))
     result = server._warm_impl("m", "5m", "tester", False, num_ctx=requested)
     assert result["reason"] == reason
@@ -788,14 +772,13 @@ def test_malformed_claim_stays_visible_in_structured_protection_refusal():
 
 
 def test_can_warm_free_mb_survives_structured_output(warm_env):
-    _device(warm_env, 8000)
-    warm_env.setattr(server, "_active_claims", lambda: [
-        {"kind": "reservation", "gb": 7, "owner": "trainer", "purpose": "sd"}])
+    _device(warm_env, 9000)
     _sizes(warm_env, {"target:latest": 9000})
     result = server._warm_impl("target", "5m", "tester", False)
     _validate_tool_output("warm", result)
     assert result["reason"] == "insufficient_headroom"
-    assert result["free_mb"] == 8000
+    assert result["free_mb"] == 9000
+    assert [(r["owner"], r["gb"]) for r in result["reservations"]] == [("trainer", 8.0)]
 
 
 def test_cleanup_warning_and_model_survive_structured_output(monkeypatch):
@@ -807,6 +790,51 @@ def test_cleanup_warning_and_model_survive_structured_output(monkeypatch):
     _validate_tool_output("unload", result)
     assert result["model"] == "warning:latest"
     assert "cleanup unavailable" in result["coordination_warning"]
+
+
+@pytest.mark.parametrize("name, arguments", [
+    ("list_claims", {}), ("release", {"claim_id": "none"}), ("history", {}),
+    ("warm", {"model": "m", "keep_alive": "0"}), ("reserve", {"gb": -1, "owner": "o", "purpose": "p"})])
+def test_a_reply_skips_only_the_sdks_second_schema_check(monkeypatch, name, arguments):
+    """It checked the constant schema itself on every call, for up to 80 ms."""
+    import asyncio
+    import jsonschema
+    from mcp import types
+    from mcp.server.fastmcp import FastMCP
+
+    tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == name)
+    plain = asyncio.run(FastMCP.call_tool(server.mcp, name, arguments))
+    content, structured = plain if isinstance(plain, tuple) else (plain, None)
+    if tool.outputSchema is not None:
+        jsonschema.validate(structured, tool.outputSchema)
+
+    def again(*args, **kwargs):
+        raise AssertionError("the result was validated twice")
+    monkeypatch.setattr(jsonschema, "validate", again)
+    reply = asyncio.run(server.mcp._mcp_server.request_handlers[types.CallToolRequest](
+        types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(
+            name=name, arguments=arguments)))).root
+    assert (reply.content, reply.structuredContent, reply.isError) == (
+        list(content), structured, False)
+
+
+def test_history_finds_a_process_by_the_label_its_events_carry():
+    """The label was read as a model name, and gained a ":latest"."""
+    label = "python.exe (pid 4242)"
+    for holders in ([{"key": "process:4242", "target": label, "kind": "process", "size_mb": 900}], []):
+        server._audit.detect_and_log(holders, scope="gpu:index=0",
+                                     observed_at="2026-01-01T00:00:00Z")
+    assert [e["target"] for e in server._history_impl(label, None, 50, None)["events"]] == [label]
+    assert server._history_impl("other", None, 50, None)["events"] == []
+    assert server._history_impl(" ", None, 50, None)["outcome"] == "refused"
+
+
+def test_history_still_finds_a_model_by_any_spelling_of_its_name():
+    server._audit.detect_and_log([], scope="s", observed_at="2026-01-01T00:00:00Z")
+    server._audit.detect_and_log(
+        server._audit.model_holders([{"name": "llama3:latest", "size_vram_mb": 5}]),
+        scope="s", observed_at="2026-01-01T00:00:01Z")
+    assert len(server._history_impl("LLAMA3", None, 50, None)["events"]) == 1
 
 
 def test_action_audit_uses_reason_when_detail_is_empty(monkeypatch):

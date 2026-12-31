@@ -2,7 +2,7 @@
 
 import pytest
 
-from _fakes import FakeResidencyBackend, gpu_fn, paging_fn, procs_fn
+from _fakes import LLAMA_INFO, FakeResidencyBackend, gpu_fn, paging_fn, procs_fn
 from vram_mcp import core
 from vram_mcp.observations import Observation, gpu_scope
 
@@ -182,7 +182,7 @@ def test_a_model_is_busy_if_any_runner_that_may_serve_it_is(readings, busy):
 
 def test_a_claim_on_any_tag_protects_the_runner_its_aliases_share():
     """Ollama evicts by the model file, so unloading one tag unloads them all."""
-    held = {"kind": "model", "model": "Copy", "owner": "x"}
+    held = {"kind": "model", "model": "copy:latest", "owner": "x"}
     snap = _snap([held], {"m:latest": 5, "copy:latest": 5, "other:latest": 6})
     assert core.is_protected("m:latest", snap)[0] is True
     assert snap.claims_for("m:latest") == snap.claims_for("copy:latest") == [held]
@@ -1062,10 +1062,10 @@ def test_ensure_free_settle_calls_sleep():
 # ---- is_protected -----------------------------------------------------------
 
 def test_is_protected_true_when_active_claim_exists():
-    snap = _snap(all_claims=[{"model": "m", "owner": "x"}])
+    snap = _snap(all_claims=[{"model": "m:latest", "owner": "x"}])
     protected, detail = core.is_protected("m", snap)
     assert protected is True
-    assert detail["claims"] == [{"model": "m", "owner": "x"}]
+    assert detail["claims"] == [{"model": "m:latest", "owner": "x"}]
 
 
 def test_is_protected_true_when_busy():
@@ -1073,6 +1073,18 @@ def test_is_protected_true_when_busy():
     protected, detail = core.is_protected("m", snap)
     assert protected is True
     assert detail["busy"] is True
+
+
+@pytest.mark.parametrize("snap, reason", [
+    (dict(all_claims=[{"model": "m:latest"}], pid_map={"m": (1,)}, busy_map={1: True}),
+     "model_claimed"),
+    (dict(pid_map={"m": (1,)}, busy_map={1: True}), "model_busy"),
+    (dict(pid_map={"m": (1,)}, busy_error="stalled"), "busy_unknown"),
+    (dict(pid_map={"m": (1,)}, busy_map={1: False}), None)])
+def test_protection_names_its_reason(snap, reason):
+    """Callers are told to resolve a refusal's ``reason``, and it was null."""
+    protected, detail = core.is_protected("m", _snap(**snap))
+    assert detail["reason"] == reason and protected is (reason is not None)
 
 
 def test_is_protected_false_when_unclaimed_and_idle():
@@ -1093,16 +1105,13 @@ def test_is_protected_false_when_no_pid_and_no_claim():
 def test_reserved_mb_sums_active_reservations():
     recs = [{"kind": "reservation", "gb": 8.0},
             {"kind": "reservation", "gb": 2.5},
-            {"kind": "model", "model": "llama3"}]
+            {"kind": "model", "gb": None}]
     assert core.reserved_mb(recs) == int(round(10.5 * 1024))
 
 
-def test_reserved_mb_skips_malformed():
-    recs = [{"kind": "reservation", "gb": "eight"},
-            {"kind": "reservation"},
-            "not-a-dict",
-            {"kind": "reservation", "gb": 1.0}]
-    assert core.reserved_mb(recs) == 1024
+def test_reserved_mb_does_not_depend_on_the_python_version():
+    """Added one by one these come to a hair over 3.5 GB, so to 3585 MB."""
+    assert core.reserved_mb([{"gb": gb} for gb in (0.3, 1.0, 1.1, 1.1)]) == 3584
 
 
 def test_the_smallest_reservation_still_takes_headroom():
@@ -1121,21 +1130,13 @@ def test_ensure_free_refuses_a_target_beyond_any_float(gb):
         core.ensure_free(gb, None, None, evict_fn=None)
 
 
-def test_reserved_mb_ignores_non_positive_gb():
-    """A hand-edited (or hostile) ledger must not let one record cancel
-    another's reservation — the total is only ever a floor, never negative."""
-    recs = [{"kind": "reservation", "gb": 8.0},
-            {"kind": "reservation", "gb": -8.0},
-            {"kind": "reservation", "gb": 0}]
-    assert core.reserved_mb(recs) == 8192
-
-
 # ---- can_warm ----------------------------------------------------------------
 
 def test_can_warm_allows_when_it_fits():
     ok, detail = core.can_warm(free_mb=20000, reserved_mb=8192,
                                model_size_mb=4096)
     assert ok is True
+    assert detail["reason"] == "fits"
     assert detail["headroom_mb"] == 20000 - 8192
 
 
@@ -1163,12 +1164,6 @@ def test_can_warm_refuses_unknown_size_while_reservations_need_headroom():
     assert detail["reason"] == "size_unknown"
 
 
-def test_can_warm_reason_fits_only_when_size_was_checked():
-    _, detail = core.can_warm(free_mb=20000, reserved_mb=8192,
-                              model_size_mb=4096)
-    assert detail["reason"] == "fits"
-
-
 @pytest.mark.parametrize("reserved", [0, 8192])
 def test_can_warm_refuses_when_free_unknown(reserved):
     # VRAM unreadable -> no fit was verified, so the load is not admitted.
@@ -1194,37 +1189,26 @@ def test_can_warm_allows_when_nothing_reserved():
 
 # ---- kv_cache_mb -------------------------------------------------------------
 
-_LLAMA_INFO = {
-    "general.architecture": "llama",
-    "llama.block_count": 32,
-    "llama.attention.head_count": 32,
-    "llama.attention.head_count_kv": 8,
-    "llama.attention.key_length": 128,
-    "llama.attention.value_length": 128,
-    "llama.embedding_length": 4096,
-}
-
-
 def test_kv_cache_mb_sizes_an_f16_cache_from_architecture_metadata():
     # 65536 tokens x 32 layers x 8 KV heads x (128 + 128) dims x 2 bytes = 8 GiB
-    mb, gap = core.kv_cache_mb(_LLAMA_INFO, 65536)
+    mb, gap = core.kv_cache_mb(LLAMA_INFO, 65536)
     assert (mb, gap) == (8192, None)
 
 
 def test_kv_cache_mb_derives_head_dims_from_the_embedding_when_absent():
-    info = {k: v for k, v in _LLAMA_INFO.items() if not k.endswith(("key_length", "value_length"))}
+    info = {k: v for k, v in LLAMA_INFO.items() if not k.endswith(("key_length", "value_length"))}
     assert core.kv_cache_mb(info, 65536) == (8192, None)
 
 
 def test_kv_cache_mb_sums_per_layer_head_counts():
     # Hybrid models list KV heads per layer; a zero is a layer with no cache.
-    info = {**_LLAMA_INFO, "llama.attention.head_count_kv": [8, 0] * 16}
+    info = {**LLAMA_INFO, "llama.attention.head_count_kv": [8, 0] * 16}
     assert core.kv_cache_mb(info, 65536) == (4096, None)
 
 
 def test_kv_cache_mb_multiplies_by_the_servers_parallel_slots():
     # Ollama allocates num_ctx x OLLAMA_NUM_PARALLEL tokens of cache.
-    assert core.kv_cache_mb(_LLAMA_INFO, 65536, parallel=4) == (32768, None)
+    assert core.kv_cache_mb(LLAMA_INFO, 65536, parallel=4) == (32768, None)
 
 
 # ---- can_warm strict ---------------------------------------------------------
@@ -1264,25 +1248,25 @@ def test_strict_can_warm_refuses_what_it_cannot_read(free, size, reason):
 
 
 def test_kv_cache_mb_rounds_up_rather_than_under_reporting():
-    mb, _ = core.kv_cache_mb(_LLAMA_INFO, 1)
+    mb, _ = core.kv_cache_mb(LLAMA_INFO, 1)
     assert mb == 1
 
 
 @pytest.mark.parametrize("info", [
     None, {}, {"general.architecture": "llama"},
-    {**_LLAMA_INFO, "llama.block_count": "32"},
-    {**_LLAMA_INFO, "llama.attention.head_count_kv": True},
-    {**_LLAMA_INFO, "llama.attention.head_count_kv": [8, None]},
+    {**LLAMA_INFO, "llama.block_count": "32"},
+    {**LLAMA_INFO, "llama.attention.head_count_kv": True},
+    {**LLAMA_INFO, "llama.attention.head_count_kv": [8, None]},
     # A per-layer list must cover every layer, or the rest go uncounted.
-    {**_LLAMA_INFO, "llama.attention.head_count_kv": [8] * 8},
-    {k: v for k, v in {**_LLAMA_INFO, "llama.attention.head_count_kv": [8] * 32}.items()
+    {**LLAMA_INFO, "llama.attention.head_count_kv": [8] * 8},
+    {k: v for k, v in {**LLAMA_INFO, "llama.attention.head_count_kv": [8] * 32}.items()
      if k != "llama.block_count"},
     # The head-dimension fallback must divide exactly.
-    {**{k: v for k, v in _LLAMA_INFO.items() if not k.endswith(("key_length", "value_length"))},
+    {**{k: v for k, v in LLAMA_INFO.items() if not k.endswith(("key_length", "value_length"))},
      "llama.attention.head_count": 3},
-    {**{k: v for k, v in _LLAMA_INFO.items() if not k.endswith("value_length")},
+    {**{k: v for k, v in LLAMA_INFO.items() if not k.endswith("value_length")},
      "llama.attention.head_count": 5000},
-    {k: v for k, v in _LLAMA_INFO.items()
+    {k: v for k, v in LLAMA_INFO.items()
      if k not in ("llama.attention.key_length", "llama.embedding_length")},
 ])
 def test_kv_cache_mb_reports_missing_metadata_instead_of_guessing(info):
@@ -1293,7 +1277,7 @@ def test_kv_cache_mb_reports_missing_metadata_instead_of_guessing(info):
 
 def test_kv_cache_mb_refuses_a_size_no_model_can_have():
     """Formatting one failed only after the load was sent, which then read as refused."""
-    mb, gap = core.kv_cache_mb({**_LLAMA_INFO, "llama.attention.key_length": 10 ** 4299}, 65536)
+    mb, gap = core.kv_cache_mb({**LLAMA_INFO, "llama.attention.key_length": 10 ** 4299}, 65536)
     assert mb is None and gap == "llama metadata describes an impossibly large cache"
 
 

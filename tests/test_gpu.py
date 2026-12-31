@@ -32,14 +32,9 @@ def _raise(exc):
      "total_mb": 12288, "used_mb": 2048, "free_mb": 10240},
 ], ids=["first", "second"])
 def test_observe_gpu_parses_only_the_selected_row(row):
-    assert gpu._observe_smi(row["index"], _smi(FAKE_CSV)).data == [row]
-
-
-def test_device_one_free_memory_cannot_hide_device_zero_pressure():
-    observation = gpu._observe_smi(0, _smi(FAKE_CSV))
-    assert observation.known is True
-    assert observation.scope == "gpu:index=0"
-    assert observation.data[0]["free_mb"] == 564
+    observation = gpu._observe_smi(row["index"], _smi(FAKE_CSV))
+    assert observation.data == [row]
+    assert observation.scope == f"gpu:index={row['index']}"
 
 
 def test_observe_gpu_skips_blank_lines():

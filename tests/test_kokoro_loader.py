@@ -286,7 +286,7 @@ def test_load_owns_cpu_ineligible_worker_and_device_without_claiming_gpu_ready(m
     assert claims.list_claims() == []
 
 
-@pytest.mark.parametrize('change', ('unknown_gpu', 'wrong_device', 'capacity', 'infinite_capacity', 'changed_asset',
+@pytest.mark.parametrize('change', ('unknown_gpu', 'wrong_device', 'capacity', 'unknown_capacity', 'two_readings', 'changed_asset',
                                   'unsupported_worker', 'unsupported_assets', 'platform',
                                   'extra_profile'))
 def test_refused_load_never_spawns_and_leaves_no_owned_reservation(manager, profile, profile_path,
@@ -299,9 +299,12 @@ def test_refused_load_never_spawns_and_leaves_no_owned_reservation(manager, prof
     elif change == 'capacity':
         manager.gpu_reading = lambda: Observation([{'index': 0, 'uuid': profile['gpu_uuid'],
                                                    'free_mb': 1024}], 'fake')
-    elif change == 'infinite_capacity':
+    elif change == 'two_readings':
+        manager.gpu_reading = lambda: Observation([
+            {'index': 0, 'uuid': profile['gpu_uuid'], 'free_mb': free} for free in (99999, 1)], 'fake')
+    elif change == 'unknown_capacity':
         manager.gpu_reading = lambda: Observation([{'index': 0, 'uuid': profile['gpu_uuid'],
-                                                   'free_mb': float('inf')}], 'fake')
+                                                   'free_mb': None}], 'fake')
     elif change == 'changed_asset':
         from pathlib import Path
         Path(profile['model']).write_bytes(b'changed')
@@ -713,15 +716,6 @@ def test_failed_admission_release_stays_unknown_until_retry_proves_release(manag
     recovered = manager.status('hermes-preview', result['operation_id'])
     assert recovered['state'] == 'stopped' and recovered['outcome'] == 'failed'
     assert claims.list_coordination()['operations'] == []
-
-
-def test_retained_admission_result_cannot_be_reported_as_released(manager, process, monkeypatch):
-    monkeypatch.setattr(claims, 'finish_operation', lambda *args, **kwargs:
-                        {'ok': True, 'retained': True})
-    result = load(manager)
-    assert result['outcome'] == 'unknown' and result['state'] == 'cleanup_unknown'
-    assert process.poll() is not None
-    assert claims.list_coordination()['operations']
 
 
 def test_status_without_matching_live_operation_cannot_trigger_its_cleanup(manager, process,

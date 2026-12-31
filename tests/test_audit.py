@@ -4,28 +4,18 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from _fakes import on_disk
+from _fakes import Clock, on_disk
 from vram_mcp import audit
 from vram_mcp._util import iso
 
 _T0 = datetime(2026, 7, 16, 18, 0, 0, tzinfo=timezone.utc)
 
 
-def _clock(start=_T0):
-    st = {"now": start}
-    def now_fn():
-        return st["now"]
-    def tick(s):
-        st["now"] = st["now"] + timedelta(seconds=s)
-    now_fn.tick = tick
-    return now_fn
-
-
 def test_log_action_writes_typed_event(tmp_path):
     p = tmp_path / "events.jsonl"
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama",
                      actor="retro-repo", force=True, outcome="ok",
-                     detail="unloaded", now_fn=_clock(), path=p)
+                     detail="unloaded", now_fn=Clock(_T0), path=p)
     events = audit.read_events(path=p)
     assert len(events) == 1
     e = events[0]
@@ -37,7 +27,7 @@ def test_log_action_writes_typed_event(tmp_path):
 
 def test_read_events_newest_first_and_limit(tmp_path):
     p = tmp_path / "events.jsonl"
-    clk = _clock()
+    clk = Clock(_T0)
     for name in ["a", "b", "c"]:
         audit.log_action(action="warm", target=name, kind="ollama",
                          now_fn=clk, path=p)
@@ -65,7 +55,7 @@ def test_read_events_decodes_only_as_far_back_as_the_limit_needs(tmp_path, monke
 
 def test_read_events_filter_by_model_and_type(tmp_path):
     p = tmp_path / "events.jsonl"
-    clk = _clock()
+    clk = Clock(_T0)
     audit.log_action(action="unload", target="qwen3:8b", kind="ollama", now_fn=clk, path=p)
     audit.log_action(action="warm", target="llama3.2", kind="ollama", now_fn=clk, path=p)
     assert [e["target"] for e in audit.read_events(model="qwen3:8b", path=p)] == ["qwen3:8b"]
@@ -85,7 +75,7 @@ def test_read_events_model_filter_matches_legacy_bare_ollama_name(tmp_path):
 
 def test_read_events_since_floor(tmp_path):
     p = tmp_path / "events.jsonl"
-    clk = _clock()
+    clk = Clock(_T0)
     audit.log_action(action="warm", target="old", kind="ollama", now_fn=clk, path=p)
     clk.tick(120)
     audit.log_action(action="warm", target="new", kind="ollama", now_fn=clk, path=p)
@@ -95,7 +85,7 @@ def test_read_events_since_floor(tmp_path):
 
 def test_log_action_respects_cap(tmp_path):
     p = tmp_path / "events.jsonl"
-    clk = _clock()
+    clk = Clock(_T0)
     for i in range(8):
         audit.log_action(action="warm", target=str(i), kind="ollama",
                          now_fn=clk, path=p, cap=5)
@@ -112,12 +102,12 @@ OLLAMA = "http://ollama"     # the scope of an Ollama reading and of actions on 
 
 def _detector(tmp_path):
     """detect_and_log bound to temp last_seen/events files and a clock."""
-    clk = _clock()
+    clk = Clock(_T0)
     log = tmp_path / "events.jsonl"
 
-    def detect(holders, *, kind="ollama", scope=OLLAMA, observed_at=None):
+    def detect(holders, *, scope=OLLAMA, observed_at=None):
         return audit.detect_and_log(
-            holders, kind=kind, scope=scope, observed_at=iso(observed_at or clk()),
+            holders, scope=scope, observed_at=iso(observed_at or clk()),
             last_seen_path=tmp_path / "last_seen.json", log_path=log, now_fn=clk)
     return detect, log, clk
 
@@ -152,9 +142,9 @@ def test_detect_first_run_sets_baseline_no_events(tmp_path):
 def test_detect_disappearance_of_process_is_unattributed(tmp_path):
     detect, log, clk = _detector(tmp_path)
     p = [_holder("process:100", "python.exe train_lora_kg.py", "process", 14492)]
-    detect(p, kind="process")   # baseline
+    detect(p)   # baseline
     clk.tick(30)
-    emitted = detect([], kind="process")  # gone
+    emitted = detect([])  # gone
     assert len(emitted) == 1
     e = emitted[0]
     assert e["type"] == "disappeared" and e["kind"] == "process"
@@ -196,16 +186,16 @@ def test_detect_corrupt_baseline_treated_as_first_run_no_storm(tmp_path):
     detect, log, clk = _detector(tmp_path)
     ls.write_text("garbage {", encoding="utf-8")
     p = [_holder("process:100", "python train.py", "process", 14492)]
-    emitted = detect(p, kind="process")
+    emitted = detect(p)
     assert emitted == []                       # corrupt baseline -> fresh first run, no storm
     assert audit.read_events(path=log) == []
     clk.tick(30)
-    gone = detect([], kind="process")
+    gone = detect([])
     assert len(gone) == 1
     assert gone[0]["type"] == "disappeared" and gone[0]["cause"] == "unattributed"
 
 
-def test_detect_baseline_without_initialized_kinds_still_fires_appeared(tmp_path):
+def test_an_empty_baseline_is_not_a_first_reading(tmp_path):
     ls = tmp_path / "last_seen.json"
     detect, log, clk = _detector(tmp_path)
     ls.write_text(json.dumps({"holders": {}, "scopes": {OLLAMA: {"holders": {}}}}),
@@ -240,22 +230,6 @@ def test_unsuccessful_actions_never_claim_a_disappearance(tmp_path):
         assert event["cause"] == "external"
 
 
-def test_one_kinds_reading_leaves_the_other_kinds_baseline(tmp_path):
-    detect, log, clk = _detector(tmp_path)
-    process = [_holder("process:100", "python train.py", "process", 12000)]
-    detect([_holder("ollama:qwen3:8b", "qwen3:8b", "ollama")])
-    detect(process, kind="process")
-
-    clk.tick(10)
-    [ollama_gone] = detect([])
-    assert ollama_gone["kind"] == "ollama"
-
-    clk.tick(10)
-    assert detect(process, kind="process") == []
-    [process_gone] = detect([], kind="process")
-    assert process_gone["kind"] == "process"
-
-
 def test_stale_source_timestamp_cannot_regress_baseline(tmp_path):
     detect, log, clk = _detector(tmp_path)
     new = [_holder("ollama:new", "new", "ollama")]
@@ -276,6 +250,38 @@ def test_a_baseline_time_without_a_zone_is_utc(tmp_path):
     before = on_disk(path)
     assert detect([], observed_at=_T0 - timedelta(seconds=10)) == []
     assert on_disk(path) == before
+
+
+def test_a_baseline_an_earlier_version_wrote_is_still_compared(tmp_path):
+    """It kept a time per holder kind and a list of the kinds it had read."""
+    detect, log, clk = _detector(tmp_path)
+    (tmp_path / "last_seen.json").write_text(json.dumps({"holders": {}, "scopes": {OLLAMA: {
+        "holders": {"ollama:old:latest": _holder("ollama:old:latest", "old:latest", "ollama")},
+        "observed_at": {"ollama": "2026-07-16T17:59:00.000000Z"},
+        "initialized_kinds": ["ollama"]}}}), encoding="utf-8")
+    events = detect([_holder("ollama:new", "new", "ollama")])
+    assert [(e["type"], e["target"]) for e in events] == [
+        ("disappeared", "old:latest"), ("appeared", "new:latest")]
+
+
+def test_an_earlier_version_finds_its_kinds_time_in_the_baseline(tmp_path):
+    """Without it, one that stalled after its reading would log the newer
+    baseline's models as gone."""
+    detect, log, clk = _detector(tmp_path)
+    detect([_holder("ollama:m", "m", "ollama")])
+    times = on_disk(tmp_path / "last_seen.json")["scopes"][OLLAMA]["observed_at"]
+    assert times == dict.fromkeys(("ollama", "process"), "2026-07-16T18:00:00.000000Z")
+
+
+@pytest.mark.parametrize("kind", ["ollama", "process"])
+def test_a_reading_older_than_an_earlier_versions_baseline_is_ignored(tmp_path, kind):
+    detect, log, clk = _detector(tmp_path)
+    detect([_holder("ollama:m", "m", "ollama")], observed_at=clk() - timedelta(seconds=60))
+    state = on_disk(tmp_path / "last_seen.json")
+    state["scopes"][OLLAMA]["observed_at"][kind] = iso(clk(), "microseconds")
+    (tmp_path / "last_seen.json").write_text(json.dumps(state), encoding="utf-8")
+    assert detect([], observed_at=clk() - timedelta(seconds=1)) == []
+    assert [e["type"] for e in detect([])] == ["disappeared"]
 
 
 def test_scoped_baselines_do_not_cross_contaminate(tmp_path):
@@ -442,7 +448,7 @@ def test_a_damaged_log_line_does_not_stop_disappearances_being_noticed(tmp_path)
     model = {"key": "ollama:m", "target": "m", "kind": "ollama", "size_mb": 5}
     for holders in ([model], []):
         emitted = audit.detect_and_log(
-            holders, kind="ollama", scope="s", observed_at="2026-07-16T18:00:00+00:00",
+            holders, scope="s", observed_at="2026-07-16T18:00:00+00:00",
             last_seen_path=seen, log_path=log)
     assert [e["type"] for e in emitted] == ["disappeared"]
 

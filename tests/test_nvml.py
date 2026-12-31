@@ -178,7 +178,7 @@ def test_nvml_busy_map_ignores_stale_samples():
         _UtilSample(222, 0, int((now - 1) * 1_000_000)),
     ])
     result = nvml_mod.nvml_busy_map(
-        [111, 222], nvml=fake, now_fn=lambda: now, recent_seconds=5,
+        [111, 222], nvml=fake, now_fn=lambda: now,
     )
     assert result == {111: None, 222: False}
     assert fake.utilization_timestamp == int((now - 5) * 1_000_000)

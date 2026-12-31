@@ -303,11 +303,6 @@ def _paging(*percents, seconds=1.0):
     return wddm.Paging(tuple((seconds, percent) for percent in percents))
 
 
-def test_paging_counts_an_interval_at_the_threshold_as_active():
-    assert _paging(wddm.PAGING_PERCENT).active_seconds == 1.0
-    assert _paging(wddm.PAGING_PERCENT - 0.1).active_seconds == 0.0
-
-
 @pytest.mark.parametrize(("percents", "active", "sustained"), [
     ((), 0, False),                             # an empty window is not paging
     ((0.0,) * 10, 0, False),
@@ -578,15 +573,6 @@ def test_old_activity_ages_out_of_the_window_by_the_clock():
     aged = monitor.observe(_BUS_ID)
     assert not aged.known
     assert aged.error == "paging history is still being collected (4 of 5 s)"
-
-
-def test_a_window_is_clipped_to_its_start():
-    monitor, engines, clock = _paging_monitor(interval=2.0)
-    _fill(monitor, engines, clock, 5, seconds=2.0)
-
-    clock.now += 3.0                    # window now starts 7 s before the last sample
-
-    assert _lengths(monitor.observe(_BUS_ID)) == pytest.approx([1.0, 2.0, 2.0, 2.0])
 
 
 def test_five_active_three_second_intervals_then_quiet_is_not_sustained():

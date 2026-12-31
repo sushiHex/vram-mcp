@@ -26,6 +26,7 @@ from typing import Annotated, Any, Optional, get_args, get_origin, get_type_hint
 
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult
 from pydantic import Field
 
 from . import __version__
@@ -48,7 +49,22 @@ from .schemas import (
     RenewResult, ReserveResult, ResidencyResult, KokoroResult,
 )
 
-mcp = FastMCP("vram-mcp")
+
+class _Server(FastMCP):
+    """The SDK checks each result against its tool's output schema, and that
+    constant schema against JSON Schema itself, on every call: ~70 ms for the
+    largest. FastMCP has validated the result by then, and the SDK passes a
+    finished ``CallToolResult`` through."""
+
+    async def call_tool(self, name, arguments):
+        result = await super().call_tool(name, arguments)
+        if not isinstance(result, tuple):
+            return result       # a tool without an output schema
+        content, structured = result
+        return CallToolResult(content=list(content), structuredContent=structured)
+
+
+mcp = _Server("vram-mcp")
 # FastMCP accepts no version, and the server beneath it otherwise announces the
 # MCP SDK's own version to every client as if it were this server's.
 mcp._mcp_server.version = __version__
@@ -182,16 +198,16 @@ def _run_detection(status: dict) -> None:
         return
     readings, loaded, others = status["observations"], status["loaded"], status.get("other_processes")
 
-    def detect(kind: str, holders: list[dict], reading: dict) -> None:
-        _audit.detect_and_log(holders, kind=kind, scope=reading["scope"],
+    def detect(holders: list[dict], reading: dict) -> None:
+        _audit.detect_and_log(holders, scope=reading["scope"],
                               observed_at=reading["observed_at"], cap=_EVENT_CAP)
 
     try:
         if loaded is not None:
-            detect("ollama", _audit.model_holders(loaded), readings["ollama"])
+            detect(_audit.model_holders(loaded), readings["ollama"])
         # From one process list, the other's holders would read as gone.
         if others is not None and both_process_lists(readings["processes"].get("coverage")):
-            detect("process", _audit.process_holders(others, _MEANINGFUL_MB), readings["processes"])
+            detect(_audit.process_holders(others, _MEANINGFUL_MB), readings["processes"])
         if status["gpus"]:
             gpu, pressure = status["gpus"][0], status["pressure"]
             _audit.maybe_log_sample({
@@ -277,9 +293,6 @@ def _coordination_result(schema: type, result: dict) -> dict:
         # "when may I try again" has one answer at the top level rather than
         # living in `operations[]` for refusals and here for unknowns.
         normalized["retry_after"] = normalized["pending_until"]
-    for field in ("claims", "reservations"):
-        if field in normalized:
-            normalized[field] = [_claims.claim_view(r) for r in normalized[field]]
     for field, annotation in _schema_fields(schema):
         if field not in normalized:
             normalized[field] = _empty_for(annotation)
@@ -310,7 +323,7 @@ def _coordination_note(status: dict) -> str:
 
 
 def _active_claims() -> list[dict] | None:
-    """Active claim records, or ``None`` when the ledger cannot be read."""
+    """Active claims, or ``None`` when the ledger cannot be read."""
     try:
         return _claims.list_claims()
     except LEDGER_ERRORS:
@@ -661,7 +674,7 @@ def _warm_impl(model: str, keep_alive: str, by: str, force: bool,
             if not allowed:
                 return {"ok": False, "outcome": "refused", "refused": True, **admission,
                         "observations": observations, **fit_inputs, "kv_cache_mb": load.kv_mb,
-                        "reservations": [r for r in active if r.get("kind") == "reservation"],
+                        "reservations": [r for r in active if r["kind"] == "reservation"],
                         "detail": _admission_refusal_detail(admission, observations, load.gap,
                                                             strict_fit)}
         result = _ollama.change_residency(name, keep_alive, resident=True,
@@ -863,9 +876,9 @@ def _history_impl(model, type_, limit, since) -> dict:
     try:
         if not 1 <= limit <= 5000:
             raise ValueError("limit must be between 1 and 5000")
-        model = canonical_model(model) if model is not None else None
-        events = _audit.read_events(model=model, type=type_, limit=limit,
-                                    since=since, path=_audit.DEFAULT_EVENTS_PATH)
+        if model is not None:       # or a process, by the label its events carry
+            model = nonblank_text(model, "model")
+        events = _audit.read_events(model=model, type=type_, limit=limit, since=since)
     except ValueError as exc:
         return _refused(str(exc))
     return {"events": events, "summary": f"{len(events)} event(s)."}
@@ -876,8 +889,9 @@ async def history(model: str | None = None, type: str | None = None,
                   limit: int = 50, since: str | None = None) -> dict:
     """The VRAM audit trail, newest first: who ran unload/ensure_free/warm, and
     which models/processes appeared or disappeared (with a best-effort cause).
-    Filter by ``model``, ``type`` (action|disappeared|appeared), ``limit``, or an
-    ISO ``since`` floor. Answers 'what happened to model X?'."""
+    Filter by ``model`` (or a process's ``target``), ``type``
+    (action|disappeared|appeared), ``limit``, or an ISO ``since`` floor.
+    Answers 'what happened to model X?'."""
     return await _in_thread(_history_impl, model, type, limit, since)
 
 
@@ -932,7 +946,7 @@ async def trend(hours: float = 1.0) -> dict:
     Answers "was this a gradual erosion or a sudden spike?" — the question a
     point-in-time ``vram_status()`` cannot. Returns direction, min/max/latest
     free MB (``latest`` is ``null`` when the newest sample carries no reading),
-    how many samples showed driver spill, and the raw samples.
+    how many samples showed the driver paging VRAM, and the raw samples.
 
     ``samples`` holds at most the 200 most recent rows so a long window can't
     flood the caller's context; ``samples_truncated`` says whether older rows

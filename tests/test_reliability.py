@@ -17,8 +17,8 @@ from pathlib import Path
 import pytest
 import requests
 
-from _fakes import FakeResidencyBackend, gpu_fn, on_disk
-from vram_mcp import audit, claims, core, server
+from _fakes import FakeResidencyBackend, forbid_collectors, forbidden, gpu_fn, on_disk
+from vram_mcp import _util, audit, claims, core, server
 from vram_mcp.observations import Observation
 from vram_mcp.ollama import OllamaClient
 
@@ -27,55 +27,17 @@ _T0 = datetime(2026, 9, 12, 12, 0, 0, tzinfo=timezone.utc)
 _MB = 1024 * 1024
 
 
-def _forbidden(*_args, **_kwargs):
-    raise AssertionError("test must inject every external reader and backend")
-
-
 @pytest.fixture
-def isolated_runtime(monkeypatch, tmp_path):
-    """Bind server-owned claims and audit calls to this test's temp directory."""
-    event_path = tmp_path / "events.jsonl"
-    baseline_path = tmp_path / "last_seen.json"
-    sample_path = tmp_path / "last_sample.json"
-
+def isolated_runtime(monkeypatch):
+    """Audit on, and no real collector or backend within reach."""
     monkeypatch.setattr(server, "_AUDIT_ON", True)
-
-    original_log = audit.log_action
-    original_detect = audit.detect_and_log
-    original_sample = audit.maybe_log_sample
-
-    def log_action(**kwargs):
-        kwargs.setdefault("path", event_path)
-        return original_log(**kwargs)
-
-    def detect_and_log(holders, **kwargs):
-        kwargs.setdefault("last_seen_path", baseline_path)
-        kwargs.setdefault("log_path", event_path)
-        return original_detect(holders, **kwargs)
-
-    def maybe_log_sample(sample, **kwargs):
-        kwargs.setdefault("state_path", sample_path)
-        kwargs.setdefault("log_path", event_path)
-        return original_sample(sample, **kwargs)
-
-    # server._audit and audit are the same module; preserve the originals above
-    # so these wrappers can safely redirect defaults bound at function creation.
-    monkeypatch.setattr(audit, "log_action", log_action)
-    monkeypatch.setattr(audit, "detect_and_log", detect_and_log)
-    monkeypatch.setattr(audit, "maybe_log_sample", maybe_log_sample)
-
-    monkeypatch.setattr(server, "_gpu_reading", _forbidden)
-    monkeypatch.setattr(server, "_procinfo_table", _forbidden)
-    monkeypatch.setattr(server, "runner_pid_map", _forbidden)
-    monkeypatch.setattr(server._nvml, "nvml_busy_map", _forbidden)
-    monkeypatch.setattr(server._ollama, "change_residency", _forbidden)
-    monkeypatch.setattr(requests.Session, "request", _forbidden)
-
+    forbid_collectors(monkeypatch)
+    monkeypatch.setattr(server._ollama, "change_residency", forbidden)
     return {
         "claims": claims._DEFAULT_PATH,
-        "events": event_path,
-        "baseline": baseline_path,
-        "sample": sample_path,
+        "events": audit.DEFAULT_EVENTS_PATH,
+        "baseline": audit.DEFAULT_LAST_SEEN_PATH,
+        "sample": audit.DEFAULT_SAMPLE_PATH,
     }
 
 
@@ -190,7 +152,7 @@ def test_ensure_free_observes_claim_added_during_first_candidate_unload(
     assert result["unloaded"] == ["first"]
     assert result["declined"][0]["name"] == "second"
     assert result["declined"][0]["reason"] == "model_claimed"
-    assert claims.list_claims("second")[0]["owner"] == "late-session"
+    assert claims.list_claims()[-1]["owner"] == "late-session"
 
 
 class _TimeoutSession:
@@ -223,9 +185,10 @@ def test_unknown_timeout_releases_owner_but_retains_lease_and_blocks_claim(
     assert operation["operation_id"] not in claims._OPERATION_LOCKS
 
     # Prove the OS owner was released independently of the still-active JSON lease.
-    fd = claims._try_operation_lock(isolated_runtime["claims"], "timeout-model:latest")
+    fd = _util.try_lock(claims._operation_lock_path(
+        isolated_runtime["claims"], "timeout-model:latest"))
     assert fd is not None
-    claims._release_operation_lock(fd)
+    _util.unlock(fd)
     with pytest.raises(ValueError, match="operation pending"):
         claims.claim("timeout-model:latest", "session-b", "generation")
 

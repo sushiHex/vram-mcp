@@ -61,7 +61,7 @@ _BUS_ID = re.compile(r"([0-9a-f]{1,8}):([0-9a-f]{1,2}):([0-9a-f]{1,2})\.([0-7])"
 _LUID = r"luid_0x(?P<high>[0-9a-f]{1,8})_0x(?P<low>[0-9a-f]{1,8})_phys_(?P<phys>\d+)"
 _PROCESS_INSTANCE = re.compile(rf"pid_(?P<pid>\d+)_{_LUID}", re.I)
 _ADAPTER_INSTANCE = re.compile(_LUID, re.I)
-_ENGINE_INSTANCE = re.compile(rf"pid_(?P<pid>\d+)_{_LUID}_eng_\d+_engtype_.*", re.I)
+_ENGINE_INSTANCE = re.compile(rf"pid_{_SYSTEM_PID}_{_LUID}_eng_\d+_engtype_.*", re.I)
 _VALID_DATA = (0, 1)  # PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA
 _TICKS_PER_SECOND = 10_000_000
 
@@ -106,11 +106,14 @@ def _luid_at(bus_id: Optional[str], adapters_fn: Callable[[], list]) -> int:
 
 
 def _instances(pattern: re.Pattern, samples: list[Sample], luid: int):
-    """``(match, status, value)`` for each instance on adapter ``luid``."""
+    """``(match, status, value)`` for each instance on adapter ``luid``;
+    LookupError if that is a linked adapter."""
     for name, status, value in samples:
         match = pattern.fullmatch(name)
         if match is not None and (int(match["high"], 16) << 32
                                   | int(match["low"], 16)) == luid:
+            if int(match["phys"]) != 0:
+                raise LookupError(_LINKED_ADAPTER)
             yield match, status, value
 
 
@@ -128,10 +131,8 @@ class NonLocal:
 
 def non_local(counters: dict[str, list[Sample]], luid: int) -> NonLocal:
     """Adapter ``luid``'s non-local memory; LookupError when it cannot be read."""
-    adapter = list(_instances(_ADAPTER_INSTANCE, counters[_ADAPTERS], luid))
-    if any(int(match["phys"]) != 0 for match, _, _ in adapter):
-        raise LookupError(_LINKED_ADAPTER)
-    total = [value for _, status, value in adapter if status in _VALID_DATA]
+    total = [value for _, status, value in _instances(
+                 _ADAPTER_INSTANCE, counters[_ADAPTERS], luid) if status in _VALID_DATA]
     if not total:
         raise LookupError("WDDM reports no readable memory counters for the "
                           "selected adapter")
@@ -312,11 +313,7 @@ def system_engine_ticks(counters: dict[str, list[Sample]], luid: int) -> dict[st
     """The System process's cumulative engine time on ``luid``, per engine,
     in 100 ns ticks. LookupError when any of them is unreadable: an idle engine
     read beside an unreadable busy one would pass for a quiet adapter."""
-    system = [(match, status, value)
-              for match, status, value in _instances(_ENGINE_INSTANCE, counters[_ENGINES], luid)
-              if int(match["pid"]) == _SYSTEM_PID]
-    if any(int(match["phys"]) != 0 for match, _, _ in system):
-        raise LookupError(_LINKED_ADAPTER)
+    system = list(_instances(_ENGINE_INSTANCE, counters[_ENGINES], luid))
     if not system:
         raise LookupError("WDDM reports no engine counters for the selected adapter")
     if any(status not in _VALID_DATA for _, status, _ in system):

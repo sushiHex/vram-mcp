@@ -4,8 +4,8 @@ NVML gives per-process VRAM directly on Linux/TCC but returns ``None`` on
 Windows/WDDM. There, NVML's selected-GPU PID set is enriched with process
 identity read through ctypes (:mod:`.winproc`), and with each process's
 non-local memory on the selected adapter (:mod:`.wddm`). Pure module: every
-external reader is injected; each degrades to ``[]``/``{}`` on any failure and
-never raises.
+external reader is injected, and none raises. A name reader that fails gives
+``{}``; a memory reader, an unavailable ``Observation``.
 """
 from __future__ import annotations
 

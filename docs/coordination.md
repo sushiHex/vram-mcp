@@ -172,7 +172,7 @@ entry has this stable shape:
 | --- | --- |
 | `operation_id` | Stable identifier for the mutation attempt. |
 | `model`, `kind`, `scope` | Canonical model, mutation kind (`warm`, `unload` or `ensure_free`), and selected GPU scope. |
-| `started_at`, `expires_at`, `pending_until` | ISO timestamps. `pending_until` is the current retry boundary and normally equals `expires_at`. |
+| `started_at`, `expires_at`, `pending_until` | ISO timestamps. `pending_until` is the current retry boundary: `expires_at`, under the name mutations report it by. |
 | `lifecycle` | `in_flight` while the owner may still be doing backend work; `unknown` after the backend result could not be established; `unrecognized` for a record written by a newer vram-mcp whose state vocabulary this version lacks. |
 | `owner_live` | Whether the operation's OS owner lock is currently held. |
 | `lease_expired` | Whether the wall-clock lease has elapsed; this never overrides `owner_live`. |
@@ -292,7 +292,8 @@ immediately racing with a conflicting request.
 
 All coordination mutation responses include `ok`, `outcome`, `model`,
 `reason`, `detail`, and `summary`. `reason` describes a local decision such as
-`model_claimed`, `operation_pending`, or `insufficient_headroom`; it is `null`
+`model_claimed`, `model_busy`, `busy_unknown` (the driver did not answer),
+`operation_pending`, or `insufficient_headroom`; it is `null`
 when there is no local decision to explain. `detail` is human-readable backend
 or observation context and is also `null` when no extra detail exists. The
 outcome meanings are independent of the local reason:
