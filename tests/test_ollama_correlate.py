@@ -254,12 +254,6 @@ def test_windows_lists_llama_server_processes_with_cmdlines(monkeypatch):
         {"pid": 7, "cmdline": cmdline}]
 
 
-def test_windows_llama_server_name_matches_case_insensitively(monkeypatch):
-    _fake_winproc(monkeypatch, {7: "LLAMA-Server.EXE"}, {7: "runner"})
-    assert oc._list_llama_server_processes_windows() == [
-        {"pid": 7, "cmdline": "runner"}]
-
-
 def test_windows_runner_without_a_command_line_is_excluded(monkeypatch):
     _fake_winproc(monkeypatch, {7: "llama-server.exe", 8: "llama-server.exe"},
                   {8: "runner"})

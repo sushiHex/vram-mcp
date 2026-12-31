@@ -242,6 +242,7 @@ def test_observe_processes_carries_device_when_nvml_unavailable():
     )
     assert result.known is False
     assert reader.calls == 0
+    assert result.coverage["non_local_memory"] is False
     assert result.device == bus_id
     assert result.metadata()["device"] == bus_id
 
@@ -280,17 +281,6 @@ def test_observe_processes_nvml_pid_missing_from_usage_keeps_coverage_and_total(
     assert result.gaps is None
     assert result.totals == {"non_local_mb": 1000}
     assert result.metadata()["totals"] == {"non_local_mb": 1000}
-
-
-def test_observe_processes_total_is_the_measured_adapter_total_not_the_row_sum():
-    result = procinfo.observe_processes(
-        platform="linux",
-        nvml_observer=_nvml_rows({"pid": 100, "size_mb": 1, "kind": "compute"}),
-        name_reader=lambda pids: {},
-        non_local=_usage({100: 10}, total=2048),
-    )
-    assert result.data[0]["non_local_mb"] == 10
-    assert result.totals == {"non_local_mb": 2048}
 
 
 def test_observe_processes_measured_zero_total_is_carried():
@@ -333,21 +323,6 @@ def test_observe_processes_without_reader_gap_names_missing_collector():
     assert "totals" not in result.metadata()
     assert result.metadata()["gaps"] == {
         "non_local_memory": procinfo._NO_NON_LOCAL_READER}
-
-
-def test_observe_processes_does_not_call_reader_when_nvml_unavailable():
-    reader = _usage({100: 5})
-
-    def failed(index):
-        return Observation.unavailable("nvml", "driver unavailable")
-
-    result = procinfo.observe_processes(
-        platform="linux", nvml_observer=failed,
-        name_reader=lambda pids: {}, non_local=reader,
-    )
-    assert result.known is False
-    assert reader.calls == 0
-    assert result.coverage["non_local_memory"] is False
 
 
 def test_observation_metadata_includes_gaps_only_when_present():

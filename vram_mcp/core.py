@@ -59,7 +59,7 @@ class Snapshot:
     register a claim while an earlier model is being unloaded. ``pid_map`` is
     keyed by canonical name, which is how ``observe_loaded`` reports a model.
     """
-    all_claims: list[dict]   # every active claim record
+    all_claims: list[dict]   # every active claim, as claims.list_claims reports it
     pid_map: dict            # Ollama tag -> its runners' PIDs; aliases share them
     busy_map: dict           # runner PID -> True | False | None
     busy_error: Optional[str] = None    # why the driver gave no busy_map
@@ -70,9 +70,7 @@ class Snapshot:
         pids = set(self.pid_map.get(model, ()))
         names = {canonical_model(model),
                  *(tag for tag, others in self.pid_map.items() if not pids.isdisjoint(others))}
-        # Canonical on both sides: a hand-edited reservation may name a model too.
-        return [c for c in self.all_claims
-                if c.get("model") and canonical_model(c["model"]) in names]
+        return [c for c in self.all_claims if c["model"] in names]
 
     def pid_for(self, model: str) -> Optional[int]:
         """The runner the model's memory is accounted to: the first listed."""
@@ -312,40 +310,31 @@ def is_protected(model_name: str, snap: Snapshot) -> tuple[bool, dict]:
     that never calls ``claim()`` still can't make a real in-flight
     generation trivially interruptible. A driver that did not answer about its
     runner protects it too. Returns ``(protected, detail)``, ``detail`` =
-    ``{"claims": [...], "busy": bool | None, "detail": str | None}``.
+    ``{"claims": [...], "busy": bool | None, "reason": str | None,
+    "detail": str | None}``.
     """
     active_claims = snap.claims_for(model_name)
     busy = snap.busy_for(model_name)
-    why = None
+    reason = why = None
     if active_claims or busy is True:
+        reason = "model_claimed" if active_claims else "model_busy"
         why = "Model is claimed or recently busy"
     elif snap.busy_error is not None and snap.pid_for(model_name) is not None:
+        reason = "busy_unknown"
         why = f"Cannot tell whether the model is busy: {snap.busy_error}"
-    return why is not None, {"claims": active_claims, "busy": busy, "detail": why}
+    return why is not None, {"claims": active_claims, "busy": busy,
+                             "reason": reason, "detail": why}
 
 
 def reserved_mb(all_claims: list[dict]) -> int:
     """Total VRAM (MB) spoken for by active reservations, rounded up: the
     smallest one still takes headroom.
 
-    ``all_claims`` is the ledger's already-expiry-filtered list, so every
-    reservation here is live. Malformed records are skipped rather than
-    raising — one unusable record must not break a status call.
-
-    Sizes ``claims.reserve`` would refuse are skipped too, with the same
-    validator: the ledger is a plain JSON file anyone can hand-edit, and a
-    negative ``gb`` would SUBTRACT from the total — letting one record cancel
-    another session's reservation — while NaN would poison the sum.
+    ``all_claims`` is what ``claims.list_claims`` reports, whose ``gb`` is a
+    valid size or ``None``: for a model claim, or a size no one could reserve.
     """
-    total = 0.0
-    for record in all_claims:
-        if not isinstance(record, dict) or record.get("kind") != "reservation":
-            continue
-        try:
-            total += positive_gb(record["gb"])
-        except (KeyError, ValueError):
-            continue
-    return math.ceil(total * _MB_PER_GB)
+    # sum() rounds differently before Python 3.12, and versions share a ledger.
+    return math.ceil(math.fsum(c["gb"] or 0 for c in all_claims) * _MB_PER_GB)
 
 
 def can_warm(*, free_mb, reserved_mb: int, model_size_mb,

@@ -234,6 +234,14 @@ def test_observe_tags_keeps_the_larger_of_tags_that_differ_only_in_case(sizes):
     assert OllamaClient(session=session).observe_tags().data == {"foo:latest": 9}
 
 
+@pytest.mark.parametrize("row", [5, {}, {"name": " "}, {"name": "a//b"}, {"name": "m:"}])
+@pytest.mark.parametrize("read", ["observe_loaded", "observe_tags"])
+def test_a_row_without_a_usable_name_leaves_the_reading_unknown(read, row):
+    session = FakeSession(get_response=FakeResponse(200, {"models": [{"name": "ok", "size": 5}, row]}))
+    reading = getattr(OllamaClient(session=session), read)()
+    assert not reading.known and reading.data is None
+
+
 def test_observe_tags_rounds_sizes_up():
     """Admission compares them with free VRAM, so a part of a megabyte counts."""
     session = FakeSession(get_response=FakeResponse(200, {"models": [

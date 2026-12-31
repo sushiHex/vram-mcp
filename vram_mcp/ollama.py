@@ -20,6 +20,11 @@ _LOOPBACK = re.compile(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)",
 _LOOPBACK_CONNECT_SECONDS = 0.5
 
 
+def is_loopback(url: str) -> bool:
+    """Does ``url`` name this machine, so that its Ollama uses this GPU?"""
+    return _LOOPBACK.match(url) is not None
+
+
 class OllamaClient:
     """Thin client over the Ollama REST API used for VRAM management.
 
@@ -43,7 +48,7 @@ class OllamaClient:
         # Windows retries a refused connection for 2 s, so a status call would
         # wait that long whenever Ollama is not running. Loopback answers at once.
         self.connect_timeout = (min(timeout, _LOOPBACK_CONNECT_SECONDS)
-                                if _LOOPBACK.match(self.base_url) else timeout)
+                                if is_loopback(self.base_url) else timeout)
         self.timeout = timeout
         # Ollama cancels a load when its client disconnects, so a request that
         # changes residency must outwait a slow load rather than abort it. The
@@ -86,38 +91,31 @@ class OllamaClient:
     def _observed(self, path: str, data=None, error: Optional[str] = None) -> Observation:
         return Observation(data, f"ollama:{path}", error=error, scope=self.base_url)
 
-    def _models(self, path: str) -> Optional[list]:
-        """The ``models`` list an endpoint returned, or ``None``."""
+    def _models(self, path: str) -> Observation[list[dict]]:
+        """The ``models`` rows an endpoint returned, with canonical names. One
+        row without a usable name leaves the whole reading unknown."""
         payload = self._read_json(path)
         rows = payload.get("models") if isinstance(payload, dict) else None
-        return rows if isinstance(rows, list) else None
+        if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and is_nonblank(row.get("name")) for row in rows):
+            return self._observed(path, error=_UNAVAILABLE)
+        try:
+            return self._observed(
+                path, [{**row, "name": canonical_model(row["name"])} for row in rows])
+        except ValueError:
+            return self._observed(path, error="Invalid model name")
 
     def observe_loaded(self) -> Observation[list[dict]]:
-        rows = self._models("/api/ps")
-        if rows is None or any(
-            not isinstance(row, dict) or not is_nonblank(row.get("name")) for row in rows
-        ):
-            return self._observed("/api/ps", error=_UNAVAILABLE)
-        try:
-            rows = [{**row, "name": canonical_model(row["name"])} for row in rows]
-        except ValueError:
-            return self._observed("/api/ps", error="Invalid model name")
-        return self._observed("/api/ps", rows)
+        return self._models("/api/ps")
 
     def observe_tags(self) -> Observation[dict]:
-        rows = self._models("/api/tags")
-        if rows is None:
-            return self._observed("/api/tags", error=_UNAVAILABLE)
+        reading = self._models("/api/tags")
+        if not reading.known:
+            return reading
         sizes = {}
-        for row in rows:
-            if not isinstance(row, dict) or not is_nonblank(row.get("name")):
-                return self._observed("/api/tags", error="Invalid model entry")
-            size = row.get("size")
+        for row in reading.data:
+            name, size = row["name"], row.get("size")
             if is_count(size) and size > 0:
-                try:
-                    name = canonical_model(row["name"])
-                except ValueError:
-                    return self._observed("/api/tags", error="Invalid model name")
                 # Tags may differ only in case; admission must fit the larger.
                 sizes[name] = max(bytes_to_mb(size, round_up=True), sizes.get(name, 0))
         return self._observed("/api/tags", sizes)

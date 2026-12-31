@@ -2,11 +2,11 @@
 
 Pure module: the real ``pynvml`` (nvidia-ml-py) is injected as the ``nvml``
 parameter, defaulting to the real package, so tests never need a real GPU or
-driver. Every function degrades to ``None``/``[]``/``{}`` on ANY failure —
-not just ``NVMLError`` but also e.g. ``AttributeError`` from the legacy
-``pynvml`` PyPI package shadowing nvidia-ml-py (missing ``nvmlMemory_v2`` /
-``*RunningProcesses_v3``) — never raises to the caller, except that
-:func:`nvml_busy_map` raises :class:`Stalled`.
+driver. Both readers survive ANY failure — not just ``NVMLError`` but also e.g.
+``AttributeError`` from the legacy ``pynvml`` PyPI package shadowing
+nvidia-ml-py (missing ``*RunningProcesses_v3``). :func:`observe_processes`
+returns an unavailable ``Observation``; :func:`nvml_busy_map` answers ``None``
+per PID, and raises only :class:`Stalled`.
 
 A driver can stall, and Python can't interrupt a thread inside a driver call.
 So every driver read a tool call waits for goes through :func:`bounded`, and a
@@ -24,6 +24,7 @@ from ._util import bytes_to_mb, nvml_text
 from .observations import Observation, gpu_scope
 
 NVML_TIMEOUT_SECONDS = 5.0
+_BUSY_SECONDS = 5.0     # how recent a utilization sample must be to count
 
 
 class Stalled(TimeoutError):
@@ -185,7 +186,6 @@ def nvml_busy_map(
     *,
     nvml=None,
     now_fn=time.time,
-    recent_seconds: float = 5.0,
 ) -> dict:
     """Busy signal for MANY pids in ONE NVML session + ONE utilization-buffer fetch.
 
@@ -196,7 +196,7 @@ def nvml_busy_map(
     for a PID we simply have no data on. Empty ``pids`` returns ``{}``
     without touching NVML.
 
-    Requests and independently filters samples newer than ``recent_seconds``.
+    Requests and independently filters samples newer than ``_BUSY_SECONDS``.
     NVML timestamps are epoch microseconds. A PID represented only by stale
     samples remains ``None`` rather than being mislabeled busy or idle.
 
@@ -208,7 +208,7 @@ def nvml_busy_map(
         return {}
 
     def read() -> dict:
-        cutoff_us = max(0, int((float(now_fn()) - recent_seconds) * 1_000_000))
+        cutoff_us = max(0, int((float(now_fn()) - _BUSY_SECONDS) * 1_000_000))
         with session(nvml) as lib:
             handle = lib.nvmlDeviceGetHandleByIndex(index)
             for s in lib.nvmlDeviceGetProcessUtilization(handle, cutoff_us):

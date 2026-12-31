@@ -160,18 +160,11 @@ def locked(path: Path, timeout: float = 5.0, poll: float = 0.05):
     lock_path = path.with_suffix(path.suffix + ".lock")
     ensure_dir(path.parent)
     deadline = time.monotonic() + timeout
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
-    acquired = False
+    while (fd := try_lock(lock_path)) is None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"could not acquire lock {lock_path}")
+        time.sleep(poll)
     try:
-        while True:
-            try:
-                _try_lock(fd)
-                acquired = True
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"could not acquire lock {lock_path}")
-                time.sleep(poll)
         if not _governs(fd, lock_path):
             raise LockDisplacedError(_DISPLACED.format(
                 lock=lock_path, when="before this operation began"))
@@ -183,11 +176,31 @@ def locked(path: Path, timeout: float = 5.0, poll: float = 0.05):
                 lock=lock_path, when="while this operation was running, so it "
                                      "may have raced a concurrent writer"))
     finally:
-        if acquired:
-            try:
-                _unlock(fd)
-            except OSError:
-                pass
+        unlock(fd)
+
+
+def try_lock(lock_path: Path) -> Optional[int]:
+    """Take ``lock_path``'s exclusive lock without waiting: a descriptor to
+    pass to :func:`unlock`, or ``None`` while another holder has it."""
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    try:
+        _try_lock(fd)
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, BlockingIOError):
+            return None
+        raise
+    return fd
+
+
+def unlock(fd: int) -> None:
+    """Release a lock :func:`try_lock` took. Closing the file releases it even
+    when unlocking fails, so that failure is not one."""
+    try:
+        _unlock(fd)
+    except OSError:
+        pass
+    finally:
         os.close(fd)
 
 
@@ -242,9 +255,11 @@ def load_json(path: Path, default_factory, is_valid):
     return default_factory()
 
 
-def _replace(tmp: Path, path: Path) -> None:
-    """``os.replace`` that rides out brief Windows sharing violations; on the
-    final failure it removes ``tmp`` and re-raises."""
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace ``path``'s contents in one step, riding out brief Windows sharing
+    violations; the final failure removes the temporary file and re-raises."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
             os.replace(tmp, path)
@@ -261,9 +276,7 @@ def _replace(tmp: Path, path: Path) -> None:
 
 def save_json_atomic(path: Path, data) -> None:
     ensure_dir(path.parent)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    _replace(tmp, path)
+    _write_atomic(path, json.dumps(data, indent=2))
 
 
 def _parse_lines(lines) -> Iterator:
@@ -307,9 +320,7 @@ def append_jsonl_capped(path: Path, record: dict, cap: int) -> None:
     if data.count(b"\n") <= cap:
         return
     kept = list(_parse_lines(data.decode("utf-8", errors="replace").splitlines()))[-(cap - cap // 10):]
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text("".join(json.dumps(r) + "\n" for r in kept), encoding="utf-8")
     try:
-        _replace(tmp, path)
-    except PermissionError:
+        _write_atomic(path, "".join(json.dumps(r) + "\n" for r in kept))
+    except OSError:
         pass  # best-effort prune; a failed prune never breaks logging

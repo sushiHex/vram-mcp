@@ -64,6 +64,20 @@ def test_load_json_wrong_shape_quarantines(tmp_path):
     assert (tmp_path / "d.json.corrupt").exists()
 
 
+def test_a_failed_prune_keeps_the_appended_record(tmp_path, monkeypatch):
+    """It escaped, and the caller dropped the rest of its events."""
+    log = tmp_path / "e.jsonl"
+    for n in range(10):
+        _util.append_jsonl_capped(log, {"n": n}, cap=10)
+
+    def full(self, *args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(type(log), "write_text", full)
+    _util.append_jsonl_capped(log, {"n": 10}, cap=10)
+    assert [row["n"] for row in _util.iter_jsonl_newest_first(log)] == list(range(10, -1, -1))
+
+
 def test_save_json_retries_replace_on_permission_error(tmp_path, monkeypatch):
     real_replace = os.replace
     calls = {"n": 0}

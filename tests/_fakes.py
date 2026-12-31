@@ -1,11 +1,49 @@
 """Test doubles shared by more than one test module."""
 
 import json
+from datetime import datetime, timedelta
 
 import requests
 
 from vram_mcp import claims, wddm, winproc
 from vram_mcp.observations import Observation, gpu_scope
+
+LLAMA_INFO = {
+    "general.architecture": "llama",
+    "llama.block_count": 32,
+    "llama.attention.head_count": 32,
+    "llama.attention.head_count_kv": 8,
+    "llama.attention.key_length": 128,
+    "llama.attention.value_length": 128,
+    "llama.embedding_length": 4096,
+}
+
+
+class Clock:
+    """A controllable now_fn: starts at ``start``, advances via ``tick(seconds)``."""
+
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def tick(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+def forbidden(*_args, **_kwargs):
+    raise AssertionError("tests must inject every external reader and backend")
+
+
+def forbid_collectors(monkeypatch):
+    """Make every real GPU, process and network reader behind the server fail."""
+    from vram_mcp import server     # here, as only server tests need the MCP SDK
+    monkeypatch.setattr(server, "_gpu_reading", forbidden)
+    monkeypatch.setattr(server, "_procinfo_table", forbidden)
+    monkeypatch.setattr(server, "runner_pid_map", forbidden)
+    monkeypatch.setattr(server._nvml, "nvml_busy_map", forbidden)
+    monkeypatch.setattr(requests.Session, "request", forbidden)
 
 
 def on_disk(path):

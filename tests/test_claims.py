@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from _fakes import kill_owner, on_disk
-from vram_mcp import _util, claims
+from _fakes import Clock, kill_owner, on_disk
+from vram_mcp import _util, claims, core
 
 # Shared test epoch: every test pins the clock here (in the past relative to
 # wall time — which is exactly why write paths must honor now_fn, never the
@@ -18,22 +18,9 @@ _T0 = datetime(2026, 7, 13, 18, 0, 0, tzinfo=timezone.utc)
 _T1 = datetime(2026, 7, 19, 12, 0, 0, tzinfo=timezone.utc)
 
 
-class _Clock:
-    """A controllable now_fn: starts at `start`, advances via .tick(seconds)."""
-
-    def __init__(self, start: datetime) -> None:
-        self.now = start
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    def tick(self, seconds: int) -> None:
-        self.now += timedelta(seconds=seconds)
-
-
 def test_claim_creates_and_list_claims_returns_it(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     result = claims.claim("llama3.2", "project-a", "narration",
                           ttl_seconds=3600, path=path, now_fn=now_fn)
     assert "claim_id" in result
@@ -48,19 +35,19 @@ def test_claim_creates_and_list_claims_returns_it(tmp_path):
 
 def test_list_claims_filters_by_model(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     claims.claim("llama3.2", "a", "x", path=path, now_fn=now_fn)
     claims.claim("qwen3:8b", "b", "y", path=path, now_fn=now_fn)
 
     assert len(claims.list_claims(path=path, now_fn=now_fn)) == 2
-    only_qwen = claims.list_claims("qwen3:8b", path=path, now_fn=now_fn)
+    only_qwen = claims.list_coordination("qwen3:8b", path=path, now_fn=now_fn)["claims"]
     assert len(only_qwen) == 1
     assert only_qwen[0]["owner"] == "b"
 
 
 def test_read_snapshot_keeps_expired_operations_and_writes_nothing(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     claims.claim("llama3.2", "a", "x", path=path, now_fn=clock)
     started = claims.begin_operation("qwen3:8b", "unload", path=path, now_fn=clock)
     kill_owner(started["operation_id"])   # the record stays; only its lock goes
@@ -76,7 +63,7 @@ def test_read_snapshot_keeps_expired_operations_and_writes_nothing(tmp_path):
 
 def test_claim_expires_after_ttl(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     claims.claim("llama3.2", "a", "x", ttl_seconds=60, path=path, now_fn=now_fn)
 
     now_fn.tick(30)
@@ -88,7 +75,7 @@ def test_claim_expires_after_ttl(tmp_path):
 
 def test_renew_extends_expiry_with_original_ttl(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     created = claims.claim("llama3.2", "a", "x", ttl_seconds=60, path=path, now_fn=now_fn)
 
     now_fn.tick(50)
@@ -102,7 +89,7 @@ def test_renew_extends_expiry_with_original_ttl(tmp_path):
 
 def test_renew_with_new_ttl_overrides(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     created = claims.claim("llama3.2", "a", "x", ttl_seconds=60, path=path, now_fn=now_fn)
     result = claims.renew(created["claim_id"], ttl_seconds=7200, path=path, now_fn=now_fn)
     assert result["expires_at"] == "2026-07-13T20:00:00Z"
@@ -115,7 +102,7 @@ def test_renew_unknown_claim_id_returns_not_ok(tmp_path):
 
 def test_release_removes_claim(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     created = claims.claim("llama3.2", "a", "x", path=path, now_fn=now_fn)
     assert claims.release(created["claim_id"], path=path) == {"ok": True}
     assert claims.list_claims(path=path, now_fn=now_fn) == []
@@ -128,35 +115,14 @@ def test_release_unknown_claim_id_returns_not_ok(tmp_path):
 
 def test_multiple_claims_same_model_independent(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     claims.claim("llama3.2", "session-a", "reason-a", path=path, now_fn=now_fn)
     claims.claim("llama3.2", "session-b", "reason-b", path=path, now_fn=now_fn)
-    active = claims.list_claims("llama3.2", path=path, now_fn=now_fn)
+    active = claims.list_coordination("llama3.2", path=path, now_fn=now_fn)["claims"]
     assert {c["owner"] for c in active} == {"session-a", "session-b"}
 
 
 # --- _save retries os.replace on Windows sharing violations
-
-
-def test_save_retries_replace_on_permission_error_then_succeeds(tmp_path, monkeypatch):
-    import os
-    real_replace = os.replace
-    calls = {"n": 0}
-
-    def flaky_replace(src, dst):
-        calls["n"] += 1
-        if calls["n"] <= 3:
-            raise PermissionError(13, "The process cannot access the file")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(_util.os, "replace", flaky_replace)
-    now_fn = _Clock(_T0)
-    result = claims.claim("llama3.2", "a", "x", path=tmp_path / "claims.json",
-                          now_fn=now_fn)
-    assert "claim_id" in result
-    assert calls["n"] == 4
-    active = claims.list_claims(path=tmp_path / "claims.json", now_fn=now_fn)
-    assert len(active) == 1
 
 
 def test_save_gives_up_after_retries_and_cleans_tmp(tmp_path, monkeypatch):
@@ -167,7 +133,7 @@ def test_save_gives_up_after_retries_and_cleans_tmp(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_util.os, "replace", always_fails)
     monkeypatch.setattr(_util, "_REPLACE_RETRY_SLEEP", 0)
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     with pytest.raises(PermissionError):
         claims.claim("llama3.2", "a", "x", path=path, now_fn=now_fn)
     assert not path.with_suffix(path.suffix + ".tmp").exists()
@@ -191,7 +157,7 @@ def test_malformed_records_are_skipped_not_fatal(tmp_path):
         good, bad_missing_key, bad_unparsable, bad_naive_dt, bad_not_a_dict,
     ]}), encoding="utf-8")
 
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     active = claims.list_claims(path=path, now_fn=now_fn)  # must not raise
     assert [r["claim_id"] for r in active] == ["good"]
 
@@ -211,7 +177,7 @@ def test_corrupt_file_raises_without_quarantining_or_overwriting(tmp_path, conte
     corrupt_path = path.with_suffix(path.suffix + ".corrupt")
     path.write_text(content, encoding="utf-8")
 
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     with pytest.raises(ValueError):
         claims.list_claims(path=path, now_fn=now_fn)
     assert path.read_text(encoding="utf-8") == content
@@ -220,7 +186,7 @@ def test_corrupt_file_raises_without_quarantining_or_overwriting(tmp_path, conte
 
 def test_missing_file_is_not_treated_as_corrupt(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     assert claims.list_claims(path=path, now_fn=now_fn) == []
     assert not path.with_suffix(path.suffix + ".corrupt").exists()
 
@@ -230,7 +196,7 @@ def test_missing_file_is_not_treated_as_corrupt(tmp_path):
 
 def test_renew_of_expired_claim_returns_not_ok(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     created = claims.claim("llama3.2", "a", "x", ttl_seconds=60,
                            path=path, now_fn=now_fn)
     now_fn.tick(61)  # past the TTL
@@ -240,7 +206,7 @@ def test_renew_of_expired_claim_returns_not_ok(tmp_path):
 
 def test_expired_records_are_pruned_by_next_write(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     claims.claim("old-model", "a", "x", ttl_seconds=60, path=path, now_fn=now_fn)
     now_fn.tick(61)  # first claim expires
     claims.claim("new-model", "b", "y", ttl_seconds=60, path=path, now_fn=now_fn)
@@ -252,7 +218,7 @@ def test_expired_records_are_pruned_by_next_write(tmp_path):
 
 def test_renew_prunes_expired_records_but_keeps_renewed_one(tmp_path):
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     claims.claim("doomed", "a", "x", ttl_seconds=60, path=path, now_fn=now_fn)
     keeper = claims.claim("keeper", "b", "y", ttl_seconds=7200,
                           path=path, now_fn=now_fn)
@@ -269,7 +235,7 @@ def test_release_prunes_with_injected_clock_sibling_survives(tmp_path):
     in the past relative to real time, so wall-clock pruning would silently
     destroy the surviving sibling claim."""
     path = tmp_path / "claims.json"
-    now_fn = _Clock(_T0)
+    now_fn = Clock(_T0)
     keeper = claims.claim("llama3.2", "keeper", "still-working",
                           ttl_seconds=3600, path=path, now_fn=now_fn)
     goner = claims.claim("qwen3:8b", "goner", "done", path=path, now_fn=now_fn)
@@ -310,6 +276,52 @@ def test_reserve_rejects_invalid_gb(tmp_path, gb):
     assert claims.list_claims(path=path, now_fn=lambda: now) == []
 
 
+@pytest.mark.parametrize("gb, counted", [
+    ("eight", None), (-8.0, None), (0, None), (True, None), (None, None), ("8", 8.0), (2, 2.0)])
+def test_a_hand_edited_size_counts_only_if_it_could_be_reserved(tmp_path, gb, counted):
+    """A negative one would cancel another session's reservation."""
+    path = tmp_path / "claims.json"
+    good = claims.reserve(1, "trainer", "dpo", path=path, now_fn=lambda: _T1)
+    ledger = on_disk(path)
+    ledger["claims"].append({**ledger["claims"][0], "claim_id": "edited", "gb": gb})
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    rows = claims.list_claims(path=path, now_fn=lambda: _T1)
+    assert [(r["claim_id"], r["gb"]) for r in rows] == [(good["claim_id"], 1.0), ("edited", counted)]
+    assert core.reserved_mb(rows) == 1024 * (1 + (counted or 0))
+
+
+@pytest.mark.parametrize("model", ["a//b", 5, "", "llama3"])
+def test_a_reservation_never_names_a_model(tmp_path, model):
+    """One with an unusable name made every status call fail while a model was
+    loaded. Its capacity still counts."""
+    path = tmp_path / "claims.json"
+    claims.reserve(8, "trainer", "dpo", path=path, now_fn=lambda: _T1)
+    ledger = on_disk(path)
+    ledger["claims"][0]["model"] = model
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    [row] = claims.list_claims(path=path, now_fn=lambda: _T1)
+    assert (row["kind"], row["model"], row["gb"]) == ("reservation", None, 8.0)
+    assert core.Snapshot([row], {}, {}).claims_for("llama3:latest") == []
+
+
+@pytest.mark.parametrize("read", [
+    claims.list_claims, lambda **kw: claims.read_snapshot(**kw)[0]])
+def test_a_claim_renewed_while_the_ledger_is_read_stays_visible(tmp_path, monkeypatch, read):
+    """The copy just read holds the old expiry. Compared with a later time, it
+    would hide a claim that never lapsed, and its model could be evicted."""
+    path, clock, load = tmp_path / "claims.json", Clock(_T1), claims._load
+    claims.reserve(8, "trainer", "dpo", ttl_seconds=60, path=path, now_fn=clock)
+    clock.tick(59)
+
+    def slow(ledger):
+        data = load(ledger)
+        clock.tick(2)
+        return data
+
+    monkeypatch.setattr(claims, "_load", slow)
+    assert [r["gb"] for r in read(path=path, now_fn=clock)] == [8.0]
+
+
 def test_reservation_expires_by_ttl(tmp_path):
     path = tmp_path / "claims.json"
     now = _T1
@@ -331,7 +343,7 @@ def test_list_claims_by_model_excludes_reservations(tmp_path):
     now = _T1
     claims.claim("llama3", "me", "chat", 3600, path=path, now_fn=lambda: now)
     claims.reserve(8.0, "trainer", "dpo", 3600, path=path, now_fn=lambda: now)
-    got = claims.list_claims("llama3", path=path, now_fn=lambda: now)
+    got = claims.list_coordination("llama3", path=path, now_fn=lambda: now)["claims"]
     assert len(got) == 1
     assert got[0]["kind"] == "model"
 
@@ -344,7 +356,7 @@ def test_legacy_record_without_kind_still_lists(tmp_path):
         {"claim_id": "old", "model": "llama3", "owner": "me",
          "purpose": "chat", "ttl_seconds": 3600, "expires_at": expires},
     ]}), encoding="utf-8")
-    got = claims.list_claims("llama3", path=path, now_fn=lambda: now)
+    got = claims.list_coordination("llama3", path=path, now_fn=lambda: now)["claims"]
     assert len(got) == 1
 
 
@@ -364,8 +376,8 @@ def test_model_claims_canonicalize_bare_names_and_registry_ports(tmp_path):
     assert [r["model"] for r in claims.list_claims(path=path, now_fn=now)] == [
         "llama3.2:latest", "localhost:5000/library/foo:latest",
     ]
-    assert len(claims.list_claims("llama3.2", path=path, now_fn=now)) == 1
-    assert len(claims.list_claims("localhost:5000/library/foo", path=path, now_fn=now)) == 1
+    assert len(claims.list_coordination("llama3.2", path=path, now_fn=now)["claims"]) == 1
+    assert len(claims.list_coordination("localhost:5000/library/foo", path=path, now_fn=now)["claims"]) == 1
 
 
 @pytest.mark.parametrize("alias", ["llama3", "library/llama3:latest",
@@ -450,7 +462,7 @@ def test_pending_operation_refuses_claim_and_same_model_force_operation(tmp_path
 
 def test_live_operation_owner_prevents_expired_lease_from_admitting_race(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
     refused = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
@@ -461,7 +473,7 @@ def test_live_operation_owner_prevents_expired_lease_from_admitting_race(tmp_pat
 
 def test_uncertain_operation_releases_owner_lock_but_renews_durable_grace(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     finished = claims.finish_operation(started["operation_id"], uncertain=True, path=path, now_fn=clock)
     assert finished["ok"] is True
@@ -610,7 +622,7 @@ def test_an_operation_lease_outlasts_its_request(tmp_path, timeout, until):
 
 def test_live_aged_warm_owner_still_blocks_same_scope_admission(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     claims.begin_operation("one", "warm", force=True, path=path, now_fn=clock)
     clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
     refused = claims.begin_operation("two", "warm", force=True, path=path, now_fn=clock)
@@ -653,7 +665,7 @@ def test_list_coordination_returns_filtered_claims_and_operations(tmp_path):
 
 def test_list_coordination_reports_unknown_until_refreshed_expiry(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     finished = claims.finish_operation(
         started["operation_id"], uncertain=True, reason="request_interrupted",
@@ -679,7 +691,6 @@ def test_list_coordination_defaults_missing_pending_boundary(tmp_path):
     path.write_text(json.dumps({"claims": [], "operations": [{
         "operation_id": "op", "model": "model:latest", "kind": "unload",
         "started_at": "2026-07-13T18:00:00Z", "expires_at": expires,
-        "pending_until": None,
     }]}), encoding="utf-8")
 
     [operation] = claims.list_coordination(path=path, now_fn=lambda: _T0)["operations"]
@@ -688,7 +699,7 @@ def test_list_coordination_defaults_missing_pending_boundary(tmp_path):
 
 def test_retry_count_survives_expiry_and_list_pruning(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     first = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     claims.finish_operation(first["operation_id"], uncertain=True, path=path, now_fn=clock)
     clock.tick(claims._OPERATION_LEASE_SECONDS + 1)
@@ -727,7 +738,7 @@ def test_a_reading_list_persists_the_abandonment_it_notices(tmp_path):
     """Pruning only retry memory is still a change; a poll must not redo it
     in memory forever without writing it down."""
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     _abandon(path, clock)
     claims.list_coordination(path=path, now_fn=clock)
     assert _retry_memory_on_disk(path) == {"model:latest": {
@@ -736,7 +747,7 @@ def test_a_reading_list_persists_the_abandonment_it_notices(tmp_path):
 
 def test_an_abandonment_is_forgotten_once_its_window_passes(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     _abandon(path, clock)
     claims.list_coordination(path=path, now_fn=clock)
     clock.tick(_WINDOW)
@@ -747,7 +758,7 @@ def test_an_abandonment_is_forgotten_once_its_window_passes(tmp_path):
 
 def test_an_abandonment_is_remembered_until_its_window_passes(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     _abandon(path, clock)
     claims.list_coordination(path=path, now_fn=clock)
     clock.tick(_WINDOW - 1)
@@ -758,7 +769,7 @@ def test_the_window_dates_from_when_abandonment_is_noticed(tmp_path):
     """An owner may stay live long past its nominal lease. Dating the memory
     from that lease would forget an abandonment the moment it happened."""
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     clock.tick(2 * _WINDOW)
     # The owner dies without finishing: its OS lock goes, its record stays.
@@ -770,7 +781,7 @@ def test_the_window_dates_from_when_abandonment_is_noticed(tmp_path):
 
 def test_each_abandonment_continues_the_run_and_restarts_its_window(tmp_path):
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     _abandon(path, clock)
     claims.list_coordination(path=path, now_fn=clock)
     clock.tick(_WINDOW - 3600)
@@ -784,7 +795,7 @@ def test_an_attempt_that_outlives_its_run_starts_a_new_one(tmp_path):
     """The attempt inherited count 1, but its run was forgotten while it was
     still live. Counting from its copy would revive that run as 2."""
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     _abandon(path, clock)
     started = claims.begin_operation("model", "unload", force=True, path=path, now_fn=clock)
     assert started["retry_count"] == 1
@@ -815,7 +826,7 @@ def test_a_refusal_records_the_abandonment_it_noticed(tmp_path):
     """Otherwise every refusal re-notices it and slides its window forward,
     and a model that is only ever refused remembers it indefinitely."""
     path = tmp_path / "claims.json"
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     claims.claim("model", "a", "p", ttl_seconds=10 * _WINDOW, path=path, now_fn=clock)
     _abandon(path, clock)       # forced past the claim, then abandoned
     noticed_at = clock.now
@@ -832,7 +843,7 @@ def test_bare_counts_from_earlier_builds_are_honoured_and_given_a_lifetime(tmp_p
     path.write_text(json.dumps({"claims": [], "operations": [],
                                 "operation_retry_counts": {"model:latest": 2}}),
                     encoding="utf-8")
-    clock = _Clock(_T0)
+    clock = Clock(_T0)
     claims.list_coordination(path=path, now_fn=clock)
     assert _retry_memory_on_disk(path) == {"model:latest": {
         "count": 2, "expires_at": _util.iso(_T0 + timedelta(seconds=_WINDOW))}}
@@ -853,7 +864,7 @@ def test_an_unreadable_retry_entry_is_dropped_rather_than_guessed(tmp_path, entr
     path.write_text(json.dumps({"claims": [], "operations": [],
                                 "operation_retry_counts": {"model:latest": entry}}),
                     encoding="utf-8")
-    assert _next_retry_count(path, _Clock(_T0)) == 0
+    assert _next_retry_count(path, Clock(_T0)) == 0
     assert _retry_memory_on_disk(path) == {}
 
 
@@ -948,9 +959,9 @@ def test_a_displaced_ledger_lock_does_not_strand_the_operation_owner(tmp_path, m
     with pytest.raises(_util.LockDisplacedError):
         claims.begin_operation("model", "unload", force=True, path=path, now_fn=lambda: _T0)
     assert claims._OPERATION_LOCKS == owners_before
-    fd = claims._try_operation_lock(path, "model:latest")
+    fd = _util.try_lock(claims._operation_lock_path(path, "model:latest"))
     assert fd is not None
-    claims._release_operation_lock(fd)
+    _util.unlock(fd)
 
 
 # ── concurrent writers ───────────────────────────────────────────────────────
@@ -1007,14 +1018,14 @@ def test_concurrent_writers_lose_no_update(tmp_path):
 
 def test_a_lock_error_other_than_contention_closes_the_file(tmp_path, monkeypatch):
     opened, closed = [], []
-    real_close = claims.os.close
+    real_close = _util.os.close
 
     def failing(fd):
         opened.append(fd)
         raise OSError("no locks available")
 
-    monkeypatch.setattr(claims, "_try_lock", failing)
-    monkeypatch.setattr(claims.os, "close", lambda fd: closed.append(fd) or real_close(fd))
+    monkeypatch.setattr(_util, "_try_lock", failing)
+    monkeypatch.setattr(_util.os, "close", lambda fd: closed.append(fd) or real_close(fd))
     with pytest.raises(OSError, match="no locks available"):
-        claims._try_operation_lock(tmp_path / "claims.json", "m:latest")
+        _util.try_lock(tmp_path / "claims.json.lock")
     assert opened and opened == closed

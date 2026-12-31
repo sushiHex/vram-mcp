@@ -10,13 +10,16 @@ _state = tempfile.TemporaryDirectory(prefix="vram-mcp-tests-", ignore_cleanup_er
 os.environ["VRAM_MCP_STATE_DIR"] = _state.name
 
 from _fakes import kill_owner
-from vram_mcp import claims, nvml
+from vram_mcp import audit, claims, nvml
 
 
 @pytest.fixture(autouse=True)
-def isolated_ledger(monkeypatch, tmp_path):
-    """Each test's own empty ledger."""
+def isolated_state(monkeypatch, tmp_path):
+    """Each test's own empty ledger and audit files."""
     monkeypatch.setattr(claims, "_DEFAULT_PATH", tmp_path / "default-claims.json")
+    monkeypatch.setattr(audit, "DEFAULT_EVENTS_PATH", tmp_path / "default-events.jsonl")
+    monkeypatch.setattr(audit, "DEFAULT_LAST_SEEN_PATH", tmp_path / "default-last_seen.json")
+    monkeypatch.setattr(audit, "DEFAULT_SAMPLE_PATH", tmp_path / "default-last_sample.json")
 
 
 @pytest.fixture(autouse=True)
